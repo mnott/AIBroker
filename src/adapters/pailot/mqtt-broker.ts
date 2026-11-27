@@ -11,7 +11,7 @@
 
 import { createServer as createTlsServer } from "node:tls";
 import { type Server } from "node:net";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
@@ -117,6 +117,17 @@ function remoteOf(client: any): string {
 const connectedClients = new Set<string>();
 
 /** Returns the number of currently connected MQTT clients. */
+/** Constant-time MQTT credential check (sha256 both sides so lengths match). */
+export function mqttCredentialsValid(
+  username: string | undefined,
+  password: Buffer | string | undefined,
+  token: string,
+): boolean {
+  const h = (v: string | Buffer) => createHash("sha256").update(v).digest();
+  const passOk = timingSafeEqual(h(password ?? ""), h(token));
+  return username === "pailot" && password !== undefined && passOk;
+}
+
 export function getMqttClientCount(): number {
   return connectedClients.size;
 }
@@ -544,7 +555,7 @@ export async function startMqttBroker(version?: string): Promise<void> {
       password: Buffer | undefined,
       callback: (error: Error | null, authenticated: boolean) => void,
     ) => {
-      const valid = username === "pailot" && password?.toString() === MQTT_TOKEN;
+      const valid = username === "pailot" && mqttCredentialsValid(username, password, MQTT_TOKEN);
       if (!valid) {
         log(`[MQTT] auth failed for user="${username ?? "(none)"}"`);
       }
