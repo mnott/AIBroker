@@ -8,6 +8,29 @@ import { PORT_FILE as PORT_FILE_PATH } from "../src/adapters/kokoro/sidecar.js";
 /** Track every fake server so teardown can close them; an open listener keeps the process alive. */
 const servers: net.Server[] = [];
 
+/** A fake sidecar that records the request JSON it received, then answers like "ok". */
+function startRecordingSidecar(recorded: unknown[]): Promise<number> {
+  return new Promise((resolve) => {
+    const server = net.createServer((sock) => {
+      let reqLine = "";
+      sock.on("data", (d) => {
+        reqLine += d.toString();
+        if (!reqLine.includes("\n")) return;
+        recorded.push(JSON.parse(reqLine.trim()));
+        const pcm = new Int16Array(480).fill(1000);
+        sock.write(JSON.stringify({ ok: true, sample_rate: 24000 }) + "\n");
+        sock.write(JSON.stringify({ chunk_b64: Buffer.from(pcm.buffer).toString("base64") }) + "\n");
+        sock.write(JSON.stringify({ done: true }) + "\n");
+        sock.end();
+      });
+    });
+    servers.push(server);
+    server.listen(0, "127.0.0.1", () => {
+      resolve((server.address() as net.AddressInfo).port);
+    });
+  });
+}
+
 /** A fake sidecar on a random port: answers with header + int16 chunks + done. */
 function startFakeSidecar(script: "ok" | "error" | "hang" | "burst"): Promise<number> {
   return new Promise((resolve) => {
@@ -213,6 +236,57 @@ describe("synthesizeSentences routes to CPU when the sidecar is absent", () => {
       chunks.push(c.audio);
     }
     assert.equal(chunks.length, 2); // sidecar served two frames
+    delete process.env.AIBROKER_TTS_BACKEND;
+  });
+
+  it("sends lang and the language-selected voice for German text", async () => {
+    const { writePortFile } = await import("../src/adapters/kokoro/sidecar.js");
+    const { synthesizeSentences } = await import("../src/adapters/kokoro/tts.js");
+    const requests: unknown[] = [];
+    const port = await startRecordingSidecar(requests);
+    writePortFile(port);
+    process.env.AIBROKER_TTS_BACKEND = "mlx";
+    for await (const _ of synthesizeSentences(
+      "Ich habe das Auto nicht gesehen, aber die Straße war sehr breit und der Wind wehte stark.",
+      undefined, 1, undefined, undefined,
+    )) void _;
+    assert.equal(requests.length, 1);
+    const req = requests[0] as { lang?: string; voice?: string };
+    assert.equal(req.lang, "de");
+    assert.equal(req.voice, "thorsten-medium"); // LANG_VOICES.de default
+    delete process.env.AIBROKER_TTS_BACKEND;
+  });
+
+  it("honors a caller-supplied voice as-is on the sidecar path", async () => {
+    const { writePortFile } = await import("../src/adapters/kokoro/sidecar.js");
+    const { synthesizeSentences } = await import("../src/adapters/kokoro/tts.js");
+    const requests: unknown[] = [];
+    const port = await startRecordingSidecar(requests);
+    writePortFile(port);
+    process.env.AIBROKER_TTS_BACKEND = "mlx";
+    for await (const _ of synthesizeSentences("Hello there. Fine.", "thorsten-medium", 1, undefined, undefined)) void _;
+    assert.equal((requests[0] as { voice: string }).voice, "thorsten-medium"); // not rejected/fallback
+    delete process.env.AIBROKER_TTS_BACKEND;
+  });
+
+  it("CPU fallback always uses an English Kokoro voice for foreign text", async () => {
+    const { writePortFile } = await import("../src/adapters/kokoro/sidecar.js");
+    const { synthesizeSentences } = await import("../src/adapters/kokoro/tts.js");
+    process.env.AIBROKER_TTS_BACKEND = "cpu"; // never spawn; port 1 dead → CPU
+    writePortFile(1);
+    const voices: string[] = [];
+    const fake = {
+      generate: async (_s: string, o: { voice: string }) => {
+        voices.push(o.voice);
+        return { audio: new Float32Array(40).fill(0.1), sampling_rate: 24000 };
+      },
+    };
+    for await (const _ of synthesizeSentences(
+      "Ich habe das Auto nicht gesehen, aber die Straße war sehr breit.",
+      undefined, 1, undefined, fake,
+    )) void _;
+    assert.ok(voices.length > 0);
+    assert.ok(voices.every((v) => v === "bm_fable"), `CPU voices: ${voices.join(",")}`);
     delete process.env.AIBROKER_TTS_BACKEND;
   });
 });

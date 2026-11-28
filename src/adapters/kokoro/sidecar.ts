@@ -19,6 +19,7 @@ import net from "node:net";
 
 import { log } from "../../core/log.js";
 import { loadTtsConfig, parseBackend, venvPythonFor, type TtsBackend } from "./backend-select.js";
+import type { SpeakLang } from "./lang-detect.js";
 
 export const SIDECAR_SCRIPT_REL = "tts-sidecar/server.py";
 export const VENV_PYTHON = join(homedir(), ".cache", "aibroker-tts", "mlx-venv", "bin", "python");
@@ -90,7 +91,7 @@ export async function probeSidecar(port: number, timeoutMs = CONNECT_TIMEOUT_MS)
 /** One request: send JSON, read streamed chunk frames until done/error. */
 export async function* streamSidecar(
   port: number,
-  req: { text: string; voice: string; speed?: number },
+  req: { text: string; voice: string; speed?: number; lang?: SpeakLang },
   signal?: AbortSignal,
 ): AsyncGenerator<{ audio: Float32Array; sampleRate: number }> {
   const sock = await new Promise<net.Socket>((resolve, reject) => {
