@@ -1085,6 +1085,37 @@ function broadcast(msg: Record<string, unknown>, direct?: boolean): void {
 }
 
 import { createVoiceBatcher } from "./voice-batch.js";
+import { getSharedMeetingHandler, isMeetingMessage, type MeetingMessage } from "./meeting.js";
+
+/**
+ * Route one inbound meeting_* message (app → hub). Returns a log line, or null
+ * for non-meeting types. Replies are text-only (`broadcastText` with
+ * `meeting:true` + `meetingId`) — no TTS/voice is ever generated for meetings.
+ */
+export async function handleMeetingMessage(msg: MeetingMessage): Promise<string | null> {
+  if (!isMeetingMessage(msg.type)) return null;
+  const handler = getSharedMeetingHandler(
+    (sessionId, text) => {
+      const bridge = getAibpBridge();
+      if (bridge && sessionId) {
+        bridge.routeFromMobile(sessionId, text);
+      } else {
+        setMessageSource("pailot");
+        onMessageRef(text, Date.now());
+        setMessageSource("whatsapp");
+      }
+    },
+    async (sessionId, text, meetingId) => {
+      // Text-only: broadcastText publishes to pailot/out with the flags;
+      // broadcastVoice/mqttPublishVoice are never reached for meeting replies.
+      await broadcastText(text, sessionId, undefined, { meeting: true, meetingId });
+    },
+  );
+  return handler.handle(msg);
+}
+
+/** The transport's handleMessage, captured when the WS gateway starts. */
+let onMessageRef: ((text: string, timestamp: number) => void | Promise<void>) = () => {};
 // --- Voice message batching ---
 // When multiple voice messages arrive within voice batch window, we combine their
 // transcripts into a single onMessage call so Claude sees them as one input.
@@ -1204,6 +1235,7 @@ export async function transcribeAndRoute(
  * @param onMessage — the same handleMessage(text, timestamp) used by the transport
  */
 export async function startWsGateway(onMessage: (text: string, timestamp: number) => void | Promise<void>): Promise<void> {
+  onMessageRef = onMessage;
   wss = new WebSocketServer({ port: WS_PORT });
 
   // Server-side ping: keep connections alive and detect dead iOS clients.
@@ -1277,6 +1309,15 @@ export async function startWsGateway(onMessage: (text: string, timestamp: number
         const rawStr = raw.toString();
         const msg = JSON.parse(rawStr);
         dbg(`RAW msg (${rawStr.length} chars): type=${msg.type}, hasAudio=${!!msg.audioBase64}, content=${(msg.content ?? "").slice(0, 50)}`);
+
+        // Meeting mode — streamed STT chunks from the PAILot app. Dispatched
+        // before session validation: a meeting belongs to its own session id,
+        // and per-turn routing must not depend on iTerm focus.
+        if (isMeetingMessage(msg.type)) {
+          const line = await handleMeetingMessage(msg as MeetingMessage);
+          if (line) log(line);
+          return;
+        }
 
         // Heartbeat ping — reply with pong immediately.
         // The clientLastActive update above already covers liveness.
@@ -1522,7 +1563,12 @@ function resolveSessionIdRaw(sessionId?: string): string | undefined {
   return hybridManager?.activeSession?.backendSessionId || undefined;
 }
 
-export async function broadcastText(text: string, sessionId?: string, direct?: boolean): Promise<void> {
+export async function broadcastText(
+  text: string,
+  sessionId?: string,
+  direct?: boolean,
+  flags?: { meeting?: boolean; meetingId?: string },
+): Promise<void> {
   const resolvedSession = await liveSession(sessionId || resolveSessionId(sessionId));
   if (resolvedSession) lastOutboundSessionId = resolvedSession;
   const traceId = randomUUID().slice(0, 8);
@@ -1530,13 +1576,13 @@ export async function broadcastText(text: string, sessionId?: string, direct?: b
 
   let pushIds: { msgId: string; seq?: number } = { msgId: randomUUID() };
   broadcast({ type: "typing", typing: false, ...(resolvedSession && { sessionId: resolvedSession }) }, direct);
-  broadcast({ type: "text", content: text, ...(resolvedSession && { sessionId: resolvedSession }) }, direct);
+  broadcast({ type: "text", content: text, ...(resolvedSession && { sessionId: resolvedSession }), ...(flags ?? {}) }, direct);
 
   // MQTT publish — always publish when broker is running
   if (isMqttRunning()) {
     if (resolvedSession) mqttPublishTyping(resolvedSession, false);
     const payloadBytes = Buffer.byteLength(text, "utf8");
-    const r = mqttPublishText(resolvedSession ?? "global", text);
+    const r = mqttPublishText(resolvedSession ?? "global", text, undefined, flags);
     pushIds = { msgId: r.msgId, seq: r.seq > 0 ? r.seq : undefined };
     log(`[TRACE ${traceId}] published to pailot/${resolvedSession ?? "global"}/out (${payloadBytes} bytes)`);
     addTrace({ traceId, event: "published_text", sessionId: resolvedSession, content_preview: contentPreview });
