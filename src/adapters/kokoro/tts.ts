@@ -345,6 +345,9 @@ export async function* synthesizeSentences(
 
   // Explicitly-provided tts instance (tests, experiments) bypasses the router.
   if (tts) {
+    if (lang !== "en") {
+      log(`TTS: ${lang} could not be spoken — Metal sidecar unavailable; used English CPU voice`);
+    }
     const cpuVoice = resolveVoice(callerVoice ?? DEFAULT_VOICE);
     for (const s of sentences) {
       if (signal?.aborted) throw new Error("TTS: synthesis aborted");

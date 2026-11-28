@@ -368,12 +368,12 @@ describe("a warming sidecar is waited for, not skipped", () => {
     process.env.AIBROKER_TTS_BACKEND = "cpu"; // dead port 1 → CPU fallback
     writePortFile(1);
     // core/log writes to stderr, not console.log — capture the real sink.
+    const fake = { generate: async () => ({ audio: new Float32Array(40).fill(0.1), sampling_rate: 24000 }) };
     const logs: string[] = [];
     const origWrite = process.stderr.write.bind(process.stderr);
     process.stderr.write = ((chunk: string | Uint8Array) => { logs.push(String(chunk)); return true; }) as typeof process.stderr.write;
 
     try {
-      const fake = { generate: async () => ({ audio: new Float32Array(40).fill(0.1), sampling_rate: 24000 }) };
       // Long enough that detectLanguage scores it "de" (stopwords ich/nicht/das + Straße).
       for await (const _ of synthesizeSentences(
         "Ich habe das Auto nicht gesehen, aber die Straße war sehr breit und der Wind wehte stark.",
