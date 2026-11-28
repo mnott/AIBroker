@@ -49,7 +49,8 @@ function printCommandList(): void {
   console.log("  mail send          Guarded reply from a mail-ingress mailbox (--mailbox --to --subject --body-file [--in-reply-to])");
   console.log("  mailbox wait       Block until this session's mailbox has a message (background wake-up; --timeout <s>, --heartbeat <s>, exit 2 on timeout; --follow streams one line per message and never exits — run it under the Monitor tool)");
   console.log("  ping               Quick heartbeat check");
-  console.log("  setup              Install service, MCP entry, hooks, env (--no-service --no-mcp --no-hooks --no-tts --yes --dry-run --force)");
+  console.log("  setup              Install service, MCP entry, hooks, env (--no-service --no-mcp --no-hooks --no-tts --yes --dry-run --force --tts-langs <list> --tts-voice-<lang> <name>)");
+  console.log("  tts languages      Show or change TTS/STT languages and voices (--tts-langs en,de --tts-voice-<lang> <name> --ask)");
   console.log("  doctor             Check the install; non-zero exit on a required failure");
   console.log("  uninstall          Remove what setup added (--purge also deletes ~/.aibroker)");
   console.log("  create-adapter     Scaffold a new adapter project");
@@ -125,7 +126,8 @@ if (helpRequested && command !== undefined && command !== "help" && command !== 
       "prefixed [Broadcast:<sender>]. --ask invites short answers; after the",
       "deadline an unanswered ask reads 'silent' unless --default-ok was passed.",
     ],
-    setup: ["Usage: aibroker setup [--no-service --no-mcp --no-hooks --no-tts --yes --dry-run --force]", "", "Install service, MCP entry, hooks, env."],
+    setup: ["Usage: aibroker setup [--no-service --no-mcp --no-hooks --no-tts --yes --dry-run --force --tts-langs <list> --tts-voice-<lang> <name>]", "", "Install service, MCP entry, hooks, env."],
+    tts: ["Usage: aibroker tts languages [--tts-langs en,de] [--tts-voice-<lang> <name>] [--ask] [--dry-run]", "", "Show the stored TTS/STT languages and voices; flags change them (downloads chosen Piper voices)."],
     doctor: ["Usage: aibroker doctor [--remeasure]", "", "Check the install; non-zero exit on a required failure.", "  --remeasure  Re-time the TTS backend and store the new first-audio figure."],
     uninstall: ["Usage: aibroker uninstall [--purge]", "", "Remove what setup added; --purge also deletes ~/.aibroker."],
     "create-adapter": [
@@ -234,6 +236,13 @@ switch (command) {
   case "uninstall": {
     const { runUninstall } = await import("./setup.js");
     await runUninstall(rest);
+    break;
+  }
+
+  case "tts": {
+    if (rest[0] !== "languages") { console.log("Usage: aibroker tts languages [--tts-langs en,de] [--tts-voice-<lang> <name>] [--ask] [--dry-run]"); process.exitCode = 1; break; }
+    const { runTtsLanguages } = await import("./setup.js");
+    await runTtsLanguages(rest.slice(1));
     break;
   }
 

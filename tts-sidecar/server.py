@@ -94,7 +94,7 @@ def piper_voice(name: str):
     """Load (downloading on first use) a Piper voice like 'thorsten-medium' or 'de_DE-thorsten-medium'."""
     if name in _piper_voices:
         return _piper_voices[name]
-    full = name if "_" in name.split("-")[0] else {"thorsten": "de_DE-", "darkman": "pl_PL-", "gosia": "pl_PL-"}.get(name.split("-")[0], "") + name
+    full = name if "_" in name.split("-")[0] else {**{k: "de_DE-" for k in ("thorsten", "thorsten_emotional", "kerstin", "ramona", "eva_k", "karlsson", "pavoque")}, **{k: "pl_PL-" for k in ("darkman", "gosia", "mc_speech")}}.get(name.split("-")[0], "") + name
     m = re.fullmatch(r"([a-z]{2})_([A-Z]{2})-([a-z0-9_]+)-([a-z_]+)", full)
     if not m:
         raise RuntimeError(f"bad piper voice name {name!r}")
@@ -289,7 +289,7 @@ def main() -> None:
                     lang = "f"
                     if not voice.lower().startswith("f"):
                         voice = "ff_siwis"
-            elif req_lang in ("de", "pl"):
+            elif req_lang != "en":  # any other language: Piper voice (de, pl, es, ...)
                 try:
                     piper_voice(voice)
                     engine = "piper"

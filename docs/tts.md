@@ -25,13 +25,16 @@ Every Python backend also installs `piper-tts` and `scipy` (~120 MB): German/Pol
 ## Files
 
 - Virtualenv: `~/.cache/aibroker-tts/<backend>-venv`
-- Config: `~/.aibroker/tts.json` with `backend`, `firstAudioMs` and `installedAt`.
+- Config: `~/.aibroker/tts.json` with `backend`, `firstAudioMs`, `installedAt`, `languages` and `voices` (see below).
+- Piper voices: `~/.cache/aibroker-tts/piper/<voice>.onnx` and `.onnx.json`; catalog cache `~/.cache/aibroker-tts/piper-voices.json`.
 
 ## Setup flags
 
 - `--no-tts`: skip the TTS step.
 - `--yes`: install without asking (needed in a non-interactive shell).
 - `--dry-run`: print each step as `would run (<label>): <command>`; nothing is executed and `tts.json` is not written.
+- `--tts-langs en,de,fr`: languages to speak and understand (English is always included).
+- `--tts-voice-<lang> <name>`: voice for one language, e.g. `--tts-voice-de kerstin-low` (also `--tts-voice-de=kerstin-low`).
 - `--force`: reinstall even if the detected backend is already stored.
 
 ## Doctor
@@ -65,3 +68,42 @@ When Piper is unavailable at runtime (missing `piper-tts`/`scipy`, download fail
 
 - kokoro-js CPU: ~4500 ms to first audio, warm.
 - mlx on Metal: ~110 ms per sentence after a 7.9 s first call.
+
+## Languages and voices
+
+After the backend, setup asks which languages to speak and understand. English is always on; the default adds the system locale's language when it is one the runtime detects (de, fr, pl). Every language of Kokoro (en, fr, es, it, pt, hi, ja, zh) and of the official [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices) catalog can be chosen: setup fetches the catalog (`voices.json`) once into the cache and merges it with the curated list.
+
+For each chosen language setup offers a voice, with the current choice as default, and can play a short sample on the local speakers before you decide. Curated voices:
+
+| Language | Voices (default first) |
+|----------|------------------------|
+| en | bm_fable, af_heart, af_bella, am_adam (Kokoro) |
+| de | thorsten-high, thorsten-medium, thorsten_emotional-medium, kerstin-low, ramona-low, eva_k-x_low, karlsson-low, pavoque-low (Piper) |
+| fr | ff_siwis (Kokoro), fr_FR-siwis-medium, fr_FR-tom-medium, fr_FR-gilles-low, fr_FR-upmc-medium (Piper) |
+| pl | darkman-medium, gosia-medium, mc_speech-medium (Piper) |
+
+Only the Piper voices you chose are downloaded (`.onnx` plus `.onnx.json`, size-checked); Kokoro voices ship with the sidecar. A short name such as `kerstin` is accepted and stored as `kerstin-low`.
+
+The choice lands in `tts.json`:
+
+```json
+{ "languages": ["en", "de"], "voices": { "en": "bm_fable", "de": "kerstin-low" } }
+```
+
+Precedence at runtime: env keys win, then `tts.json`, then the registry default.
+
+- Voice per language: `AIBROKER_TTS_VOICE_<LANG>` (for example `AIBROKER_TTS_VOICE_DE=de_DE-thorsten-high`), then `voices.<lang>`, then the default.
+- Allowed speech-recognition languages: `AIBROKER_STT_LANGS`, then `languages`, then `de,en,fr,pl`.
+
+Spoken-reply language detection currently routes en, de, fr and pl; the other chosen languages are stored, downloaded and understood by speech recognition, and the sidecar speaks any Piper voice it is asked for by name.
+
+`--yes` or a non-interactive shell takes the defaults (or the stored choices when setup is re-run); `--dry-run` prints what would be stored and downloaded.
+
+## Changing the choice later
+
+```
+aibroker tts languages                         # show current languages and voices
+aibroker tts languages --tts-langs en,de,fr    # change the languages
+aibroker tts languages --tts-voice-de kerstin-low
+aibroker tts languages --ask                   # walk the questions, current values as defaults
+```

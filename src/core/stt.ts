@@ -296,7 +296,7 @@ export async function transcribeFile(audioPath: string, d: SttDeps = realDeps): 
         try {
           const url = await d.ensureServer(cppModel);
           if (url) {
-            const r = await transcribeRestricted(url, wav, allowedLangs(d.env), d);
+            const r = await transcribeRestricted(url, wav, allowedLangs(d.env, d.home), d);
             langNote = ` lang=${r.lang} detected=${r.detected}${r.prob !== null ? ` p=${r.prob.toFixed(3)}` : " (out-of-set, best avg_logprob)"}`;
             if (r.probs?.length) langNote += ` top3=${r.probs.map((x) => `${x.code}:${x.prob.toFixed(3)}`).join(",")}`;
             // Forensics: keep the raw note and the WAV actually sent to whisper

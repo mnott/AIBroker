@@ -2,7 +2,7 @@ import "./home-guard.js";
 import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
-import { writeFileSync } from "node:fs";
+import { writeFileSync, existsSync } from "node:fs";
 import { PORT_FILE as PORT_FILE_PATH } from "../src/adapters/kokoro/sidecar.js";
 
 /** Track every fake server so teardown can close them; an open listener keeps the process alive. */
@@ -532,5 +532,147 @@ describe("setup tts step and doctor remeasure", () => {
       assert.equal(calls, 0);
       assert.equal(loadTtsConfig(h), null);
     }
+  });
+});
+
+describe("tts languages and voices (registry, config, setup flow, env override)", () => {
+  const CATALOG = {
+    "es_ES-davefx-medium": { lang: "es" },
+    "ar_JO-kareem-medium": { lang: "ar" },
+    "de_DE-kerstin-low": { lang: "de" },
+    "de_DE-bogus": { lang: "de" },
+    "xx": { lang: "zz" },
+  };
+  const freshHome = () => mkdtempSync(pjoin(tmpdir(), "ttsl-"));
+  const sysFor = (home: string, env: Record<string, string> = {}) => ({ home, platform: "freebsd", env, which: () => null }) as any;
+  const baseDeps = (over: Record<string, unknown> = {}) => ({
+    exec: async () => ({ ok: true }), measure: async () => 1,
+    confirm: async () => false, ask: async () => "", interactive: false, ...over,
+  }) as any;
+  const fetched: string[] = [];
+  const fakeFetch = async (url: string) => { if (!url.endsWith("voices.json")) fetched.push(url); return new TextEncoder().encode("x").buffer as ArrayBuffer; };
+
+  it("registry: curated set plus fixture catalog languages; junk ignored; refresh stores it", async () => {
+    const { buildRegistry, parsePiperCatalog, refreshPiperCatalog, piperCatalogPath } = await import("../src/adapters/kokoro/voice-registry.js");
+    const h = freshHome();
+    assert.deepEqual(parsePiperCatalog("junk"), {});
+    assert.equal(Object.keys(parsePiperCatalog(CATALOG)).sort().join(), "ar,de,es");
+    assert.ok(buildRegistry(h).fr.voices.some((v) => v.name === "fr_FR-siwis-medium"));
+    assert.equal(buildRegistry(h).ar, undefined);
+    const ok = await refreshPiperCatalog(h, async () => new TextEncoder().encode(JSON.stringify(CATALOG)).buffer as ArrayBuffer);
+    assert.ok(ok && existsSync(piperCatalogPath(h)));
+    const reg = buildRegistry(h);
+    assert.equal(reg.ar.defaultVoice, "ar_JO-kareem-medium");
+    assert.ok(reg.es.voices.some((v) => v.name === "es_ES-davefx-medium"));
+    assert.equal(reg.de.defaultVoice, "thorsten-high", "catalog never displaces curated default");
+    assert.equal(await refreshPiperCatalog(freshHome(), async () => { throw new Error("offline"); }), false);
+  });
+
+  it("config round trip keeps languages and voices; junk is dropped", async () => {
+    const h = freshHome();
+    saveTtsConfig(h, { backend: "cpu", firstAudioMs: null, installedAt: "t", languages: ["en", "de"], voices: { en: "bm_fable", de: "kerstin-low" } });
+    assert.deepEqual(loadTtsConfig(h)?.languages, ["en", "de"]);
+    assert.deepEqual(loadTtsConfig(h)?.voices, { en: "bm_fable", de: "kerstin-low" });
+    saveTtsConfig(h, { backend: "cpu", firstAudioMs: null, installedAt: "t", languages: ["EN", "x1"] as any, voices: { de: 5 } as any });
+    assert.deepEqual(loadTtsConfig(h)?.languages, ["en"]);
+    assert.equal(loadTtsConfig(h)?.voices, undefined);
+  });
+
+  it("tts.ts voice: env overrides config overrides registry default; mismatched stored voice ignored", async () => {
+    const { resolveLangVoice } = await import("../src/adapters/kokoro/tts.js");
+    const h = freshHome();
+    assert.equal(resolveLangVoice("de", h, {}), "thorsten-high");
+    saveTtsConfig(h, { backend: "cpu", firstAudioMs: null, installedAt: "t", voices: { de: "kerstin-low", fr: "ff_siwis" } });
+    assert.equal(resolveLangVoice("de", h, {}), "kerstin-low");
+    assert.equal(resolveLangVoice("de", h, { AIBROKER_TTS_VOICE_DE: "de_DE-thorsten-high" }), "de_DE-thorsten-high");
+    saveTtsConfig(h, { backend: "cpu", firstAudioMs: null, installedAt: "t", voices: { de: "ff_siwis" } });
+    assert.equal(resolveLangVoice("de", h, {}), "thorsten-high");
+  });
+
+  it("stt languages: env > config > default", async () => {
+    const { allowedLangs } = await import("../src/core/stt.js");
+    const h = freshHome();
+    assert.deepEqual(allowedLangs({}, h), ["de", "en", "fr", "pl"]);
+    saveTtsConfig(h, { backend: "cpu", firstAudioMs: null, installedAt: "t", languages: ["en", "fr"] });
+    assert.deepEqual(allowedLangs({}, h), ["en", "fr"]);
+    assert.deepEqual(allowedLangs({ AIBROKER_STT_LANGS: "pl" }, h), ["pl"]);
+  });
+
+  it("setup flow: default answers = English + locale language, defaults, piper voice downloaded", async () => {
+    const { ttsStep } = await import("../src/daemon/setup.js");
+    const h = freshHome(); fetched.length = 0;
+    const out: string[] = [];
+    await ttsStep(sysFor(h), [], baseDeps({ interactive: true, locale: "de_DE.UTF-8", fetch: fakeFetch }), (l) => out.push(l));
+    const c = loadTtsConfig(h)!;
+    assert.deepEqual(c.languages, ["en", "de"]);
+    assert.deepEqual(c.voices, { en: "bm_fable", de: "thorsten-high" });
+    assert.ok(fetched.some((u) => u.endsWith("/de/de_DE/thorsten/high/de_DE-thorsten-high.onnx")));
+    assert.ok(existsSync(pjoin(h, ".cache", "aibroker-tts", "piper", "de_DE-thorsten-high.onnx.json")));
+    assert.ok(out.some((l) => /stt will transcribe: en, de/.test(l)));
+  });
+
+  it("setup flow: choose de+fr with kerstin, sample on request, only chosen piper voices fetched", async () => {
+    const { ttsStep } = await import("../src/daemon/setup.js");
+    const h = freshHome(); fetched.length = 0;
+    const answers = ["de, fr", "", "kerstin", ""]; // langs, en voice -> default, de voice, fr voice -> default
+    const spoken: string[] = [];
+    const deps = baseDeps({
+      interactive: true, locale: "en_US", fetch: fakeFetch,
+      ask: async () => answers.shift() ?? "",
+      confirm: async (q: string) => /Hear a sample of German/.test(q),
+      speak: async (_t: string, v: string) => { spoken.push(v); },
+    });
+    await ttsStep(sysFor(h), [], deps, () => {});
+    const c = loadTtsConfig(h)!;
+    assert.deepEqual(c.languages, ["en", "de", "fr"]);
+    assert.equal(c.voices?.de, "kerstin-low");
+    assert.equal(c.voices?.fr, "ff_siwis");
+    assert.deepEqual(spoken, ["kerstin-low"]);
+    assert.ok(fetched.every((u) => u.includes("de_DE-kerstin-low")), "only the chosen piper voice is downloaded");
+    assert.equal(fetched.length, 2);
+  });
+
+  it("setup flow: --yes takes defaults without asking; stored choices are the next defaults", async () => {
+    const { ttsStep } = await import("../src/daemon/setup.js");
+    const h = freshHome(); fetched.length = 0;
+    const deps = baseDeps({ ask: async () => { throw new Error("asked"); }, confirm: async () => { throw new Error("asked"); }, fetch: fakeFetch, locale: "fr_FR" });
+    await ttsStep(sysFor(h), ["--yes"], deps, () => {});
+    assert.deepEqual(loadTtsConfig(h)?.languages, ["en", "fr"]);
+    assert.equal(fetched.length, 0, "default fr voice is Kokoro, nothing to download");
+    saveTtsConfig(h, { ...loadTtsConfig(h)!, languages: ["en", "pl"], voices: { pl: "gosia-medium" } });
+    await ttsStep(sysFor(h), ["--yes"], deps, () => {});
+    assert.deepEqual(loadTtsConfig(h)?.voices, { en: "bm_fable", pl: "gosia-medium" });
+  });
+
+  it("setup flow: --tts-langs / --tts-voice-<lang> flags, any catalog language, dry-run writes nothing", async () => {
+    const { ttsStep, checkArgs } = await import("../src/daemon/setup.js");
+    const h = freshHome(); fetched.length = 0;
+    const catalog = new TextEncoder().encode(JSON.stringify(CATALOG)).buffer as ArrayBuffer;
+    const fetchBoth = async (u: string) => (u.endsWith("voices.json") ? catalog : fakeFetch(u));
+    const argv = ["--yes", "--tts-langs", "de,es", "--tts-voice-de=ramona", "--tts-voice-es", "es_ES-davefx-medium"];
+    assert.equal(checkArgs("setup", argv, () => {}), null);
+    assert.equal(checkArgs("setup", ["--tts-langs"], () => {}), 1);
+    assert.equal(checkArgs("setup", ["--bogus"], () => {}), 1);
+    const out: string[] = [];
+    await (await import("../src/adapters/kokoro/voice-registry.js")).refreshPiperCatalog(h, fetchBoth); // dry-run reads the cache only
+    await ttsStep(sysFor(h), ["--dry-run", ...argv], baseDeps({ fetch: fetchBoth }), (l) => out.push(l));
+    assert.equal(loadTtsConfig(h), null);
+    assert.ok(out.some((l) => /would store: languages=en,de,es voices=en=bm_fable,de=ramona-low,es=es_ES-davefx-medium/.test(l)), out.join("\n"));
+    await ttsStep(sysFor(h), argv, baseDeps({ fetch: fetchBoth }), () => {});
+    assert.deepEqual(loadTtsConfig(h)?.languages, ["en", "de", "es"]);
+    assert.ok(fetched.some((u) => u.includes("/es/es_ES/davefx/medium/")));
+  });
+
+  it("tts languages command: shows, changes with flags, env override noted", async () => {
+    const { runTtsLanguages } = await import("../src/daemon/setup.js");
+    const h = freshHome(); fetched.length = 0;
+    const out: string[] = [];
+    await runTtsLanguages([], sysFor(h), (l) => out.push(l));
+    assert.match(out[0], /no languages stored/);
+    await runTtsLanguages(["--tts-langs", "de", "--tts-voice-de", "thorsten-medium"], sysFor(h), () => {}, baseDeps({ fetch: fakeFetch }));
+    out.length = 0;
+    await runTtsLanguages([], sysFor(h, { AIBROKER_TTS_VOICE_DE: "de_DE-thorsten-high" }), (l) => out.push(l));
+    assert.ok(out.some((l) => /de \(German\): de_DE-thorsten-high \(env override\)/.test(l)), out.join("\n"));
+    assert.equal(loadTtsConfig(h)?.voices?.de, "thorsten-medium");
   });
 });

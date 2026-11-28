@@ -31,7 +31,7 @@ export function ensureEnglish(langs: string[]): string[] {
 
 /** Locale (e.g. "de-DE", "en_US") → 2-letter code, or null. */
 export function localeLang(locale: string | undefined): string | null {
-  const m = /^[a-z]{2}(?=[-_])/i.exec((locale ?? "").trim());
+  const m = /^([a-z]{2})(?=[-_])/i.exec((locale ?? "").trim());
   return m ? m[1].toLowerCase() : null;
 }
 
@@ -71,8 +71,12 @@ export function pickVoice(reg: VoiceRegistry, lang: string, explicit?: string): 
   const entry = reg[lang];
   if (!entry) return null;
   const want = explicit?.trim();
-  if (want && entry.voices.some((v) => v.name === want || v.name.endsWith(`-${want}`))) return want;
-  return entry.defaultVoice;
+  if (!want) return entry.defaultVoice;
+  // Exact, "<region>-name" suffix ("de_DE-kerstin-low" for "kerstin-low"), or speaker prefix ("kerstin").
+  const hit = entry.voices.find((v) => v.name === want)
+    ?? entry.voices.find((v) => v.name.endsWith(`-${want}`))
+    ?? entry.voices.find((v) => v.name.replace(/^[a-z]{2}_[A-Z]{2}-/, "").startsWith(`${want}-`));
+  return hit ? hit.name : entry.defaultVoice;
 }
 
 /** The default voice per language for a chosen set (registry defaults). */

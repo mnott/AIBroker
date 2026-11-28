@@ -20,8 +20,15 @@ import type { SpeakLang } from "./lang-detect.js";
 /** Speaker names the sidecar prefixes for a language when given in short form. */
 const SHORT_PIPER_LANG: Record<string, SpeakLang> = {
   thorsten: "de",
+  thorsten_emotional: "de",
+  kerstin: "de",
+  ramona: "de",
+  eva_k: "de",
+  karlsson: "de",
+  pavoque: "de",
   darkman: "pl",
   gosia: "pl",
+  mc_speech: "pl",
 };
 
 /** Kokoro language codes: first letter of the voice name. */

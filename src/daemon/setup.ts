@@ -13,7 +13,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathS
 import { userInfo } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { detectBackend, installPlan, loadTtsConfig, runInstall, saveTtsConfig, type InstallDeps } from "../adapters/kokoro/backend-select.js";
+import { detectBackend, installPlan, loadTtsConfig, runInstall, saveTtsConfig, type InstallDeps, type TtsBackend } from "../adapters/kokoro/backend-select.js";
 import { resolveBin } from "../core/bins.js";
 import { plistEnvEntries, serviceEnv, xmlEscape } from "../core/service-env.js";
 
@@ -511,10 +511,12 @@ export function uninstall(s: Sys, opts: Opts, say: Say = console.log): number {
 }
 
 /** Flags that take a value: the token after them is the value, not an option. */
-const VALUE_FLAGS = ["--tts-langs", "--tts-voice-en", "--tts-voice-de", "--tts-voice-fr", "--tts-voice-pl"];
+const isValueFlag = (a: string) => a === "--tts-langs" || /^--tts-voice-[a-z]{2}$/.test(a);
+/** `--tts-langs=de,fr` / `--tts-voice-de=kerstin-low` single-token forms. */
+const isInlineValueFlag = (a: string) => /^--tts-langs=./.test(a) || /^--tts-voice-[a-z]{2}=./.test(a);
 
 const FLAGS = {
-  setup: ["--no-service", "--no-mcp", "--no-hooks", "--no-tts", "--yes", "--dry-run", "--force", ...VALUE_FLAGS],
+  setup: ["--no-service", "--no-mcp", "--no-hooks", "--no-tts", "--yes", "--dry-run", "--force", "--tts-langs <list>", "--tts-voice-<lang> <name>"],
   uninstall: ["--no-service", "--no-mcp", "--no-hooks", "--dry-run", "--purge"],
 };
 
@@ -525,7 +527,8 @@ export function checkArgs(cmd: keyof typeof FLAGS, argv: string[], say: Say = co
   if (argv.includes("--help") || argv.includes("-h")) { say(usage(cmd)); return 0; }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (VALUE_FLAGS.some((f) => a === f)) {
+    if (isInlineValueFlag(a) && cmd === "setup") continue;
+    if (isValueFlag(a) && cmd === "setup") {
       const val = argv[i + 1];
       if (val === undefined || val.startsWith("-")) { say(`missing value for ${a}`); say(usage(cmd)); return 1; }
       i++; // the value is not an option
@@ -536,7 +539,7 @@ export function checkArgs(cmd: keyof typeof FLAGS, argv: string[], say: Say = co
   return null;
 }
 
-import { buildRegistry } from "../adapters/kokoro/voice-registry.js";
+import { buildRegistry, refreshPiperCatalog } from "../adapters/kokoro/voice-registry.js";
 import { downloadPiperVoices } from "../adapters/kokoro/backend-select.js";
 import { defaultLanguages, ensureEnglish, parseLangsFlag, parseVoiceFlags, pickVoice, piperVoicesToDownload, withLanguages, type LanguageSelection } from "../adapters/kokoro/tts-languages.js";
 
@@ -582,17 +585,27 @@ export async function ttsStep(s: Sys, argv: string[], deps: TtsStepDeps, say: Sa
         if (!yes && !deps.interactive) { say("  skipped (not interactive; rerun with --yes)"); return; }
         if (!yes && !(await deps.confirm(`  Install the ${backend} voice backend (~${plan.approxDownloadMB} MB)? [y/N] `))) { say("  skipped"); return; }
         const r = await runInstall(plan, deps);
-        saveTtsConfig(s.home, { backend: r.backend, firstAudioMs: r.firstAudioMs, installedAt: r.installedAt });
+        saveTtsConfig(s.home, { ...loadTtsConfig(s.home), backend: r.backend, firstAudioMs: r.firstAudioMs, installedAt: r.installedAt });
         if (r.error) say(`  install failed, using cpu: ${r.error}`);
         else say(`  ${r.backend} ready, first audio ${r.firstAudioMs} ms`);
       }
     }
   } else {
-    if (!dry) saveTtsConfig(s.home, { backend, firstAudioMs: null, installedAt: new Date().toISOString() });
+    if (!dry) saveTtsConfig(s.home, { ...loadTtsConfig(s.home), backend, firstAudioMs: null, installedAt: new Date().toISOString() });
     say(`  backend ${backend}: bundled kokoro-js, nothing to install`);
   }
 
-  // ── languages + voices ────────────────────────────────────────────────
+  await languagesStep(s, argv, deps, say, backend);
+}
+
+/**
+ * Languages + voices: ask (or take flags/defaults), download chosen Piper voices,
+ * store in tts.json. Shared by `aibroker setup` and `aibroker tts languages`.
+ */
+export async function languagesStep(s: Sys, argv: string[], deps: TtsStepDeps, say: Say = console.log, backendHint?: TtsBackend): Promise<void> {
+  const dry = argv.includes("--dry-run");
+  const yes = argv.includes("--yes");
+  if (!dry && deps.fetch) await refreshPiperCatalog(s.home, deps.fetch);
   const reg = buildRegistry(s.home);
   const stored = loadTtsConfig(s.home);
   const langsFromFlags = parseLangsFlag(argv);
@@ -651,7 +664,7 @@ export async function ttsStep(s: Sys, argv: string[], deps: TtsStepDeps, say: Sa
     say(`  piper voices not downloaded (${pipers.join(", ")}): no fetch available`);
   }
 
-  const cfg = loadTtsConfig(s.home) ?? { backend, firstAudioMs: null, installedAt: new Date().toISOString() };
+  const cfg = loadTtsConfig(s.home) ?? { backend: backendHint ?? "cpu", firstAudioMs: null, installedAt: new Date().toISOString() };
   saveTtsConfig(s.home, withLanguages(cfg, sel));
   say(`  stored: languages=${langs.join(",")} voices=${Object.entries(voices).map(([k, v]) => `${k}=${v}`).join(",")}`);
   say(`  stt will transcribe: ${langs.join(", ")}`);
@@ -706,4 +719,31 @@ export async function runSetup(argv: string[], s?: Sys, say: Say = console.log, 
 export async function runUninstall(argv: string[], s?: Sys, say: Say = console.log): Promise<void> {
   const early = checkArgs("uninstall", argv, say);
   process.exitCode = early ?? (uninstall(s ?? realSys(), parseOpts(argv), say) ? 1 : 0);
+}
+
+/** Current choices as printable lines (`aibroker tts languages`). */
+export function showTtsLanguages(s: Sys, say: Say = console.log): void {
+  const cfg = loadTtsConfig(s.home);
+  const reg = buildRegistry(s.home);
+  if (!cfg?.languages?.length) return say("no languages stored yet (defaults apply: de,en,fr,pl); run `aibroker tts languages --ask` or `aibroker setup`");
+  say(`languages: ${cfg.languages.join(", ")}`);
+  for (const l of cfg.languages) {
+    const env = s.env[`AIBROKER_TTS_VOICE_${l.toUpperCase()}`]?.trim();
+    const v = env || cfg.voices?.[l] || reg[l]?.defaultVoice || "?";
+    say(`  ${l} (${reg[l]?.label ?? l}): ${v}${env ? " (env override)" : ""}`);
+  }
+  if (s.env.AIBROKER_STT_LANGS?.trim()) say(`  note: AIBROKER_STT_LANGS=${s.env.AIBROKER_STT_LANGS} overrides the STT languages`);
+}
+
+/**
+ * `aibroker tts languages [--tts-langs a,b] [--tts-voice-<lang> name] [--ask] [--dry-run]`:
+ * no arguments shows the stored choices; flags change them without the full
+ * setup (no backend install); --ask walks the questions with current values as defaults.
+ */
+export async function runTtsLanguages(argv: string[], s?: Sys, say: Say = console.log, tts?: TtsStepDeps): Promise<void> {
+  const sys = s ?? realSys();
+  const changing = argv.some((a) => a === "--ask" || a === "--tts-langs" || a.startsWith("--tts-langs=") || /^--tts-voice-[a-z]{2}/.test(a));
+  if (!changing) return showTtsLanguages(sys, say);
+  const deps = tts ?? await realTtsDeps();
+  await languagesStep(sys, argv.includes("--ask") ? argv : [...argv, "--yes"], deps, say);
 }

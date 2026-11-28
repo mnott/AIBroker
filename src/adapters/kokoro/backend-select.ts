@@ -171,8 +171,15 @@ export function saveTtsConfig(home: string, cfg: TtsConfig): void {
 /** Speaker prefixes for short names, mirroring tts-sidecar/server.py piper_voice. */
 const PIPER_SHORT_PREFIX: Record<string, string> = {
   thorsten: "de_DE-",
+  thorsten_emotional: "de_DE-",
+  kerstin: "de_DE-",
+  ramona: "de_DE-",
+  eva_k: "de_DE-",
+  karlsson: "de_DE-",
+  pavoque: "de_DE-",
   darkman: "pl_PL-",
   gosia: "pl_PL-",
+  mc_speech: "pl_PL-",
 };
 
 /** Resolve a short name ("thorsten-high") to its full form ("de_DE-thorsten-high"); full names pass through. */

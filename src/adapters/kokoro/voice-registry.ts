@@ -9,7 +9,7 @@
  */
 
 import { join } from "node:path";
-import { loadJson } from "../../core/json-store.js";
+import { loadJson, saveJson } from "../../core/json-store.js";
 
 export type VoiceEngine = "kokoro" | "piper";
 
@@ -47,7 +47,7 @@ export const CURATED_LANGUAGES: LanguageEntry[] = [
     code: "fr", label: "French", engine: "kokoro", defaultVoice: "ff_siwis",
     voices: [
       { name: "ff_siwis", engine: "kokoro" },
-      { name: "piper fr_FR-siwis-medium", engine: "piper" },
+      { name: "fr_FR-siwis-medium", engine: "piper" },
       { name: "fr_FR-tom-medium", engine: "piper" },
       { name: "fr_FR-gilles-low", engine: "piper" },
       { name: "fr_FR-upmc-medium", engine: "piper" },
@@ -137,4 +137,23 @@ export function knownVoice(reg: VoiceRegistry, lang: string, voice: string): boo
 /** The stored default voice for a language, or null when the registry does not know it. */
 export function defaultVoiceFor(reg: VoiceRegistry, lang: string): string | null {
   return reg[lang]?.defaultVoice ?? null;
+}
+
+export const PIPER_CATALOG_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/voices.json";
+
+/**
+ * Fetch the official catalog into the cache so every Piper language becomes
+ * selectable. Never throws: returns true when a parseable catalog was stored.
+ * A present cache is kept unless `force`.
+ */
+export async function refreshPiperCatalog(home: string, fetchFn: (url: string) => Promise<ArrayBuffer>, force = false): Promise<boolean> {
+  if (!force && loadPiperCatalog(home)) return true;
+  try {
+    const raw = JSON.parse(Buffer.from(await fetchFn(PIPER_CATALOG_URL)).toString("utf8")) as unknown;
+    if (!Object.keys(parsePiperCatalog(raw)).length) return false;
+    saveJson(piperCatalogPath(home), raw);
+    return true;
+  } catch {
+    return false;
+  }
 }
