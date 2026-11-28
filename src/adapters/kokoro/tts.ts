@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { log } from "../../core/log.js";
 import { resolveFfmpegBin } from "../../core/bins.js";
 import { sidecarSupervisor, streamSidecar, resolveBackend } from "./sidecar.js";
+import { detectLanguage, type SpeakLang } from "./lang-detect.js";
 
 
 export type KokoroVoice =
@@ -39,6 +40,18 @@ const DEFAULT_VOICE: KokoroVoice =
   (process.env.MSGBRIDGE_TTS_VOICE as KokoroVoice | undefined) ??
   (process.env.WHAZAA_TTS_VOICE as KokoroVoice | undefined) ??
   "bm_fable";
+
+/**
+ * Voice per language for the sidecar path (Kokoro/Piper on Metal). English keeps
+ * the existing DEFAULT_VOICE resolution; other languages have their own env key.
+ * Names here are not validated against KNOWN_VOICES — the sidecar resolves them.
+ */
+const LANG_VOICES: Record<SpeakLang, string> = {
+  en: process.env.AIBROKER_TTS_VOICE_EN ?? DEFAULT_VOICE,
+  de: process.env.AIBROKER_TTS_VOICE_DE ?? "thorsten-medium",
+  fr: process.env.AIBROKER_TTS_VOICE_FR ?? "ff_siwis",
+  pl: process.env.AIBROKER_TTS_VOICE_PL ?? "darkman-medium",
+};
 
 const MODEL_ID = "onnx-community/Kokoro-82M-v1.0-ONNX";
 
@@ -314,16 +327,20 @@ export async function* synthesizeSentences(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   tts?: any,
 ): AsyncGenerator<{ audio: Float32Array; sampleRate: number; backend?: "mlx" }> {
-  voice = resolveVoice(voice || DEFAULT_VOICE);
+  const lang = detectLanguage(text);
+  // Caller-supplied voice applies to English on the sidecar path; only the CPU
+  // kokoro-js path validates against KNOWN_VOICES (it can only speak English).
+  const callerVoice = voice?.trim() ? voice : undefined;
   const sentences = splitFirstChunk(splitIntoSentences(text));
   const rate = speed !== undefined && Number.isFinite(speed) && speed > 0 ? speed : 1.0;
   let sampleRate = 24_000;
 
   // Explicitly-provided tts instance (tests, experiments) bypasses the router.
   if (tts) {
+    const cpuVoice = resolveVoice(callerVoice ?? DEFAULT_VOICE);
     for (const s of sentences) {
       if (signal?.aborted) throw new Error("TTS: synthesis aborted");
-      const r = await tts.generate(s, { voice, speed: rate });
+      const r = await tts.generate(s, { voice: cpuVoice, speed: rate });
       sampleRate = r.sampling_rate ?? sampleRate;
       if (r.audio && r.audio.length > 0) yield { audio: r.audio, sampleRate };
     }
@@ -335,7 +352,9 @@ export async function* synthesizeSentences(
   if (port !== null && resolveBackend() !== "cpu") {
     try {
       let served = 0;
-      for await (const chunk of streamSidecar(port, { text: sentences.join(" "), voice, speed: rate }, signal)) {
+      const sidecarVoice = lang === "en" ? (callerVoice ?? LANG_VOICES.en) : LANG_VOICES[lang];
+      if (lang !== "en") log(`TTS: language=${lang} voice=${sidecarVoice}`);
+      for await (const chunk of streamSidecar(port, { text: sentences.join(" "), voice: sidecarVoice, speed: rate, lang }, signal)) {
         sampleRate = chunk.sampleRate;
         served++;
         yield { ...chunk, backend: "mlx" };
@@ -349,10 +368,12 @@ export async function* synthesizeSentences(
     }
   }
 
+  // CPU fallback: kokoro-js only speaks English, so always use an English voice.
   await ensureInitialized();
+  const cpuVoice = resolveVoice(callerVoice ?? DEFAULT_VOICE);
   for (const s of sentences) {
     if (signal?.aborted) throw new Error("TTS: synthesis aborted");
-    const r = await ttsInstance!.generate(s, { voice, speed: rate });
+    const r = await ttsInstance!.generate(s, { voice: cpuVoice, speed: rate });
     sampleRate = r.sampling_rate ?? sampleRate;
     if (r.audio && r.audio.length > 0) yield { audio: r.audio, sampleRate };
   }

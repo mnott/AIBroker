@@ -10,7 +10,7 @@ loaded once and warmed up at start, so requests answer in ~100 ms instead of
 the ~4.5 s cold cost of the kokoro-js CPU path.
 
 Protocol (all frames newline-delimited JSON):
-  request : {"text": str, "voice": "bm_fable", "speed": 1.0}   (one line)
+  request : {"text": str, "voice": "bm_fable", "speed": 1.0, "lang": "en|de|fr|pl"}   (one line; lang optional)
   response: {"ok": true, "sample_rate": 24000}                  (header line)
             {"chunk_b64": "<int16 mono PCM>"}                   (0..n lines)
             {"done": true}                                      (final line)
@@ -26,6 +26,7 @@ import base64
 import json
 import math
 import os
+import re
 import sys
 import time
 
@@ -75,6 +76,68 @@ def lang_code(voice: str) -> str:
     if v.startswith("b"):
         return "b"
     return "a"
+
+
+PIPER_DIR = os.path.join(os.path.expanduser("~"), ".cache", "aibroker-tts", "piper")
+PIPER_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
+_piper_voices = {}
+_warned = set()
+
+
+def warn_once(key: str, msg: str) -> None:
+    if key not in _warned:
+        _warned.add(key)
+        print(f"tts-sidecar: {msg}", file=sys.stderr, flush=True)
+
+
+def piper_voice(name: str):
+    """Load (downloading on first use) a Piper voice like 'thorsten-medium' or 'de_DE-thorsten-medium'."""
+    if name in _piper_voices:
+        return _piper_voices[name]
+    full = name if "_" in name.split("-")[0] else {"thorsten": "de_DE-", "darkman": "pl_PL-", "gosia": "pl_PL-"}.get(name.split("-")[0], "") + name
+    m = re.fullmatch(r"([a-z]{2})_([A-Z]{2})-([a-z0-9_]+)-([a-z_]+)", full)
+    if not m:
+        raise RuntimeError(f"bad piper voice name {name!r}")
+    lang, region, speaker, quality = m.groups()
+    os.makedirs(PIPER_DIR, exist_ok=True)
+    onnx = os.path.join(PIPER_DIR, full + ".onnx")
+    for suffix in (".onnx", ".onnx.json"):
+        dest = os.path.join(PIPER_DIR, full + suffix)
+        if not os.path.exists(dest) or os.path.getsize(dest) == 0:
+            import urllib.request
+            url = f"{PIPER_BASE}/{lang}/{lang}_{region}/{speaker}/{quality}/{full}{suffix}"
+            print(f"tts-sidecar: downloading {url}", file=sys.stderr, flush=True)
+            urllib.request.urlretrieve(url, dest + ".part")
+            os.replace(dest + ".part", dest)
+        if not os.path.exists(dest) or os.path.getsize(dest) == 0:
+            raise RuntimeError(f"piper voice file missing: {dest}")
+    from piper import PiperVoice  # lazy: only needs piper-tts in the venv
+
+    v = PiperVoice.load(onnx)
+    _piper_voices[name] = v
+    return v
+
+
+def piper_generate(text: str, voice: str, speed: float, out_rate: int):
+    """Yield float32 mono arrays at out_rate."""
+    import numpy as np
+
+    v = piper_voice(voice)
+    try:
+        from piper import SynthesisConfig
+        cfg = SynthesisConfig(length_scale=1.0 / speed)
+    except Exception:
+        cfg = None
+    for ch in v.synthesize(text, cfg) if cfg else v.synthesize(text):
+        a = np.asarray(ch.audio_float_array, dtype=np.float32).reshape(-1)
+        sr = int(ch.sample_rate)
+        if sr != out_rate and a.shape[-1] > 0:
+            from math import gcd
+            from scipy.signal import resample_poly
+            g = gcd(out_rate, sr)
+            a = resample_poly(a, out_rate // g, sr // g).astype(np.float32)
+        if a.shape[-1] > 0:
+            yield a
 
 
 class Backend:
@@ -192,6 +255,7 @@ def main() -> None:
                 req = json.loads(line)
                 text = str(req.get("text", ""))
                 voice = str(req.get("voice", "bm_fable"))
+                req_lang = str(req.get("lang", "en")).lower()
                 speed = float(req.get("speed", 1.0))
                 if not math.isfinite(speed) or speed <= 0:
                     speed = 1.0
@@ -206,13 +270,26 @@ def main() -> None:
                 return
 
             lang = lang_code(voice)
+            engine = "kokoro"
+            if req_lang == "fr":
+                lang = "f"
+                if not voice.lower().startswith("f"):
+                    voice = "ff_siwis"
+            elif req_lang in ("de", "pl"):
+                try:
+                    piper_voice(voice)
+                    engine = "piper"
+                except Exception as e:
+                    warn_once(req_lang, f"piper unavailable for {req_lang} ({e}); falling back to English Kokoro")
+                    voice, lang = "bm_fable", "b"
             try:
                 self.send({"ok": True, "sample_rate": sample_rate})
                 gap = int(sample_rate * 0.25)
                 for i, s in enumerate(sentences):
                     if i > 0:
                         self.send({"chunk_b64": base64.b64encode(bytes(gap * 2)).decode("ascii")})
-                    for pcm in backend.generate(s, voice, speed, lang):
+                    gen = piper_generate(s, voice, speed, sample_rate) if engine == "piper" else backend.generate(s, voice, speed, lang)
+                    for pcm in gen:
                         pcm = pcm.clip(-1.0, 1.0)
                         int16 = (pcm * 32767.0).astype("<i2").tobytes()
                         self.send({"chunk_b64": base64.b64encode(int16).decode("ascii")})

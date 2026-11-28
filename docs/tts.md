@@ -44,6 +44,19 @@
 
 Python backends run through the sidecar `tts-sidecar/server.py`. On any error (missing venv, crash, timeout) synthesis falls back to kokoro-js on CPU, so voice replies keep working.
 
+## Languages
+
+Voice replies speak German, French, Polish and English. `src/adapters/kokoro/lang-detect.ts` scores the text against stopword sets and distinctive characters (ä ö ü ß / é è ê à ç / ą ć ę ł ń ó ś ź ż) and picks the majority language; ties, weak signals and very short text fall back to English. The detected `lang` is sent in the sidecar request so the engine picks the right voice:
+
+| Language | Engine | Default voice | Override |
+|----------|--------|---------------|----------|
+| en | Kokoro (sidecar) | `AIBROKER_TTS_VOICE` / `bm_fable` | `AIBROKER_TTS_VOICE_EN` |
+| fr | Kokoro (sidecar) | `ff_siwis` | `AIBROKER_TTS_VOICE_FR` |
+| de | Piper | `thorsten-medium` | `AIBROKER_TTS_VOICE_DE` |
+| pl | Piper | `darkman-medium` | `AIBROKER_TTS_VOICE_PL` |
+
+Piper voices (de/pl) auto-download to `~/.cache/aibroker-tts/piper/` on first use; they are never committed. A caller-supplied voice is honored for English only; other languages use their configured voice. The CPU kokoro-js fallback speaks everything with an English voice — it cannot synthesize de/fr/pl correctly, so multilingual replies require a sidecar backend (`mlx`, `torch` or `onnx`).
+
 ## Measured
 
 - kokoro-js CPU: ~4500 ms to first audio, warm.
