@@ -16,6 +16,7 @@ import { log } from "../../core/log.js";
 import { resolveFfmpegBin } from "../../core/bins.js";
 import { sidecarSupervisor, streamSidecar, resolveBackend } from "./sidecar.js";
 import { detectLanguage, type SpeakLang } from "./lang-detect.js";
+import { selectSidecarVoice, voiceFitsLanguage } from "./voice-select.js";
 
 
 export type KokoroVoice =
@@ -352,8 +353,16 @@ export async function* synthesizeSentences(
   if (port !== null && resolveBackend() !== "cpu") {
     try {
       let served = 0;
-      const sidecarVoice = lang === "en" ? (callerVoice ?? LANG_VOICES.en) : LANG_VOICES[lang];
-      if (lang !== "en") log(`TTS: language=${lang} voice=${sidecarVoice}`);
+      // An explicit caller voice wins when it belongs to the detected language;
+      // a mismatch keeps the per-language default so replies never mis-speak.
+      const fallback = lang === "en" ? (callerVoice ?? LANG_VOICES.en) : LANG_VOICES[lang];
+      const sidecarVoice = selectSidecarVoice(lang, callerVoice, fallback);
+      if (lang !== "en") {
+        log(`TTS: language=${lang} voice=${sidecarVoice}`);
+        if (callerVoice && !voiceFitsLanguage(callerVoice, lang)) {
+          log(`TTS: requested voice "${callerVoice}" does not fit ${lang}; using "${sidecarVoice}"`);
+        }
+      }
       for await (const chunk of streamSidecar(port, { text: sentences.join(" "), voice: sidecarVoice, speed: rate, lang }, signal)) {
         sampleRate = chunk.sampleRate;
         served++;
