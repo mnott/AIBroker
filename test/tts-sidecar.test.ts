@@ -253,7 +253,7 @@ describe("synthesizeSentences routes to CPU when the sidecar is absent", () => {
     assert.equal(requests.length, 1);
     const req = requests[0] as { lang?: string; voice?: string };
     assert.equal(req.lang, "de");
-    assert.equal(req.voice, "thorsten-medium"); // LANG_VOICES.de default
+    assert.equal(req.voice, "thorsten-high"); // registry default for de (env/config overrides still win)
     delete process.env.AIBROKER_TTS_BACKEND;
   });
 
