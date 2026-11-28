@@ -19,6 +19,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { resolveBin, resolveFfmpegBin, resolveWhisperBin } from "./bins.js";
+import { loadTtsConfig } from "../adapters/kokoro/backend-select.js";
 import { log } from "./log.js";
 import { readDebugSidecar, sttDebugEnabled, sttDebugDir, topLanguageProbs, writeDebugNote, type DebugDecode, type DebugLangProb } from "./stt-debug.js";
 
@@ -111,10 +112,19 @@ export function noSpeechReply(lang?: string): string {
 
 export const DEFAULT_STT_LANGS = "de,en,fr,pl";
 
-/** Allowed transcription languages (AIBROKER_STT_LANGS, comma list of ISO codes). */
-export function allowedLangs(env: NodeJS.ProcessEnv = process.env): string[] {
-  const l = (env.AIBROKER_STT_LANGS ?? DEFAULT_STT_LANGS).split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
-  return l.length ? l : DEFAULT_STT_LANGS.split(",");
+/**
+ * Allowed transcription languages. Precedence: AIBROKER_STT_LANGS (env, comma
+ * list of ISO codes) wins for compatibility; then tts.json `languages` written
+ * by setup; then DEFAULT_STT_LANGS.
+ */
+export function allowedLangs(env: NodeJS.ProcessEnv = process.env, home?: string): string[] {
+  const fromEnv = (env.AIBROKER_STT_LANGS ?? "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+  if (fromEnv.length) return fromEnv;
+  if (home) {
+    const langs = loadTtsConfig(home)?.languages;
+    if (langs?.length) return [...langs];
+  }
+  return DEFAULT_STT_LANGS.split(",");
 }
 
 /**
@@ -286,7 +296,7 @@ export async function transcribeFile(audioPath: string, d: SttDeps = realDeps): 
         try {
           const url = await d.ensureServer(cppModel);
           if (url) {
-            const r = await transcribeRestricted(url, wav, allowedLangs(d.env), d);
+            const r = await transcribeRestricted(url, wav, allowedLangs(d.env, d.home), d);
             langNote = ` lang=${r.lang} detected=${r.detected}${r.prob !== null ? ` p=${r.prob.toFixed(3)}` : " (out-of-set, best avg_logprob)"}`;
             if (r.probs?.length) langNote += ` top3=${r.probs.map((x) => `${x.code}:${x.prob.toFixed(3)}`).join(",")}`;
             // Forensics: keep the raw note and the WAV actually sent to whisper

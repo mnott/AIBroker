@@ -8,6 +8,7 @@
  *   anything else -> cpu (bundled kokoro-js, no Python).
  */
 
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadJson, saveJson } from "../../core/json-store.js";
 
@@ -115,18 +116,120 @@ export async function runInstall(plan: InstallPlan, deps: InstallDeps): Promise<
 
 // ── stored choice ─────────────────────────────────────────────────────────
 
-export interface TtsConfig { backend: TtsBackend; firstAudioMs: number | null; installedAt: string }
+export interface TtsConfig {
+  backend: TtsBackend;
+  firstAudioMs: number | null;
+  installedAt: string;
+  /** Languages to speak and understand (2-letter codes; English always kept). */
+  languages?: string[];
+  /** Per-language voice, as stored ("thorsten-high" or "de_DE-thorsten-high"). */
+  voices?: Record<string, string>;
+}
 export const ttsConfigPath = (home: string) => join(home, ".aibroker", "tts.json");
+
+/** Defensive parse: array of 2-letter codes; junk entries dropped. */
+function parseLanguages(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out = [...new Set(v.filter((x) => typeof x === "string" && /^[a-z]{2}$/.test(x.trim().toLowerCase())).map((x) => x.trim().toLowerCase()))];
+  return out.length ? out : undefined;
+}
+
+/** Defensive parse: map of strings; junk entries dropped. */
+function parseVoices(v: unknown): Record<string, string> | undefined {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (/^[a-z]{2}$/.test(k) && typeof val === "string" && val.trim()) out[k] = val.trim();
+  }
+  return Object.keys(out).length ? out : undefined;
+}
 
 export function loadTtsConfig(home: string): TtsConfig | null {
   const r = loadJson<Partial<TtsConfig>>(ttsConfigPath(home));
   if (r.status !== "ok") return null;
   const backend = parseBackend(r.data.backend);
   if (!backend) return null;
-  return { backend, firstAudioMs: typeof r.data.firstAudioMs === "number" ? r.data.firstAudioMs : null, installedAt: String(r.data.installedAt ?? "") };
+  const cfg: TtsConfig = {
+    backend,
+    firstAudioMs: typeof r.data.firstAudioMs === "number" ? r.data.firstAudioMs : null,
+    installedAt: String(r.data.installedAt ?? ""),
+  };
+  const languages = parseLanguages(r.data.languages);
+  if (languages) cfg.languages = languages;
+  const voices = parseVoices(r.data.voices);
+  if (voices) cfg.voices = voices;
+  return cfg;
 }
 
 /** Atomic write (temp + rename via json-store). */
 export function saveTtsConfig(home: string, cfg: TtsConfig): void {
   saveJson(ttsConfigPath(home), cfg);
+}
+
+// ── Piper voice download (setup-time, additive to the sidecar's runtime path) ─
+
+/** Speaker prefixes for short names, mirroring tts-sidecar/server.py piper_voice. */
+const PIPER_SHORT_PREFIX: Record<string, string> = {
+  thorsten: "de_DE-",
+  thorsten_emotional: "de_DE-",
+  kerstin: "de_DE-",
+  ramona: "de_DE-",
+  eva_k: "de_DE-",
+  karlsson: "de_DE-",
+  pavoque: "de_DE-",
+  darkman: "pl_PL-",
+  gosia: "pl_PL-",
+  mc_speech: "pl_PL-",
+};
+
+/** Resolve a short name ("thorsten-high") to its full form ("de_DE-thorsten-high"); full names pass through. */
+export function resolvePiperFullName(name: string): string | null {
+  const full = name.trim();
+  if (/^[a-z]{2}_[A-Z]{2}-/.test(full)) return full;
+  const speaker = full.split("-")[0];
+  const prefix = PIPER_SHORT_PREFIX[speaker];
+  const cand = prefix ? `${prefix}${full}` : full;
+  return /^[a-z]{2}_[A-Z]{2}-[a-z0-9_]+-[a-z_]+$/.test(cand) ? cand : null;
+}
+
+/** https://huggingface.co/rhasspy/piper-voices/resolve/main/<lang>/<lang>_<REGION>/<speaker>/<quality>/<name><suffix> */
+export function piperVoiceUrl(full: string, suffix: string): string {
+  const m = /^([a-z]{2})_([A-Z]{2})-([a-z0-9_]+)-([a-z_]+)$/.exec(full);
+  if (!m) throw new Error(`bad piper voice name ${full}`);
+  const [, lang, region, speaker, quality] = m;
+  return `https://huggingface.co/rhasspy/piper-voices/resolve/main/${lang}/${lang}_${region}/${speaker}/${quality}/${full}${suffix}`;
+}
+
+export interface DownloadDeps {
+  fetch(url: string): Promise<ArrayBuffer>;
+  now?: () => Date;
+}
+
+/**
+ * Download `<name>.onnx` and `<name>.onnx.json` for each name into
+ * ~/.cache/aibroker-tts/piper/ (the same dir the sidecar uses). Existing
+ * non-empty files are left alone; a bad name or failed download is reported,
+ * never thrown. Returns one line per action taken.
+ */
+export async function downloadPiperVoices(names: string[], home: string, deps: DownloadDeps): Promise<string[]> {
+  const dir = join(TTS_CACHE_ROOT(home), "piper");
+  const lines: string[] = [];
+  for (const name of names) {
+    const full = resolvePiperFullName(name);
+    if (!full) { lines.push(`  piper: bad voice name "${name}"`); continue; }
+    mkdirSync(dir, { recursive: true });
+    for (const suffix of [".onnx", ".onnx.json"]) {
+      const dest = join(dir, full + suffix);
+      if (existsSync(dest) && statSync(dest).size > 0) continue;
+      try {
+        const buf = await deps.fetch(piperVoiceUrl(full, suffix));
+        writeFileSync(dest, Buffer.from(buf));
+        if (!existsSync(dest) || statSync(dest).size === 0) { lines.push(`  piper: ${full}${suffix} downloaded but empty`); continue; }
+        lines.push(`  piper: downloaded ${full}${suffix}`);
+      } catch (err) {
+        lines.push(`  piper: download failed for ${full}${suffix}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+  return lines;
 }

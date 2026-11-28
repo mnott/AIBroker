@@ -9,12 +9,14 @@
 
 import { execSync } from "node:child_process";
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { log } from "../../core/log.js";
 import { resolveFfmpegBin } from "../../core/bins.js";
 import { sidecarSupervisor, streamSidecar, resolveBackend, SIDECAR_WAIT_MS } from "./sidecar.js";
+import { loadTtsConfig } from "./backend-select.js";
+import { buildRegistry, defaultVoiceFor } from "./voice-registry.js";
 import { detectLanguage, type SpeakLang } from "./lang-detect.js";
 import { selectSidecarVoice, voiceFitsLanguage } from "./voice-select.js";
 
@@ -43,16 +45,19 @@ const DEFAULT_VOICE: KokoroVoice =
   "bm_fable";
 
 /**
- * Voice per language for the sidecar path (Kokoro/Piper on Metal). English keeps
- * the existing DEFAULT_VOICE resolution; other languages have their own env key.
- * Names here are not validated against KNOWN_VOICES — the sidecar resolves them.
+ * Voice per language for the sidecar path (Kokoro/Piper on Metal), resolved at
+ * call time instead of module load so setup/config changes take effect:
+ * env AIBROKER_TTS_VOICE_<LANG> wins (compatibility with hosts that set it),
+ * then tts.json voices[lang] when it fits the language, then the registry default.
+ * Names are not validated against KNOWN_VOICES — the sidecar resolves them.
  */
-const LANG_VOICES: Record<SpeakLang, string> = {
-  en: process.env.AIBROKER_TTS_VOICE_EN ?? DEFAULT_VOICE,
-  de: process.env.AIBROKER_TTS_VOICE_DE ?? "thorsten-medium",
-  fr: process.env.AIBROKER_TTS_VOICE_FR ?? "ff_siwis",
-  pl: process.env.AIBROKER_TTS_VOICE_PL ?? "darkman-medium",
-};
+export function resolveLangVoice(lang: string, home = homedir(), env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env[`AIBROKER_TTS_VOICE_${lang.toUpperCase()}`];
+  if (fromEnv?.trim()) return fromEnv.trim();
+  const stored = loadTtsConfig(home)?.voices?.[lang]?.trim();
+  if (stored && voiceFitsLanguage(stored, lang as SpeakLang)) return stored;
+  return defaultVoiceFor(buildRegistry(home), lang) ?? DEFAULT_VOICE;
+}
 
 const MODEL_ID = "onnx-community/Kokoro-82M-v1.0-ONNX";
 
@@ -382,7 +387,7 @@ export async function* synthesizeSentences(
       let served = 0;
       // An explicit caller voice wins when it belongs to the detected language;
       // a mismatch keeps the per-language default so replies never mis-speak.
-      const fallback = lang === "en" ? (callerVoice ?? LANG_VOICES.en) : LANG_VOICES[lang];
+      const fallback = lang === "en" ? (callerVoice ?? resolveLangVoice("en")) : resolveLangVoice(lang);
       const sidecarVoice = selectSidecarVoice(lang, callerVoice, fallback);
       if (lang !== "en") {
         log(`TTS: language=${lang} voice=${sidecarVoice}`);

@@ -131,7 +131,7 @@ describe("textToVoiceNote passes the raw voice to the sidecar", () => {
     assert.equal(requests.length, 1);
     const req = requests[0] as { lang?: string; voice?: string };
     assert.equal(req.lang, "de");
-    assert.equal(req.voice, "thorsten-medium"); // mismatch → language default, not bm_fable
+    assert.equal(req.voice, "thorsten-high"); // mismatch → language default, not bm_fable
   });
 });
 
