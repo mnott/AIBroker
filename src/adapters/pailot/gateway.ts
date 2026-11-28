@@ -1522,7 +1522,12 @@ function resolveSessionIdRaw(sessionId?: string): string | undefined {
   return hybridManager?.activeSession?.backendSessionId || undefined;
 }
 
-export async function broadcastText(text: string, sessionId?: string, direct?: boolean): Promise<void> {
+export async function broadcastText(
+  text: string,
+  sessionId?: string,
+  direct?: boolean,
+  flags?: { meeting?: boolean; meetingId?: string },
+): Promise<void> {
   const resolvedSession = await liveSession(sessionId || resolveSessionId(sessionId));
   if (resolvedSession) lastOutboundSessionId = resolvedSession;
   const traceId = randomUUID().slice(0, 8);
@@ -1530,13 +1535,13 @@ export async function broadcastText(text: string, sessionId?: string, direct?: b
 
   let pushIds: { msgId: string; seq?: number } = { msgId: randomUUID() };
   broadcast({ type: "typing", typing: false, ...(resolvedSession && { sessionId: resolvedSession }) }, direct);
-  broadcast({ type: "text", content: text, ...(resolvedSession && { sessionId: resolvedSession }) }, direct);
+  broadcast({ type: "text", content: text, ...(resolvedSession && { sessionId: resolvedSession }), ...(flags ?? {}) }, direct);
 
   // MQTT publish — always publish when broker is running
   if (isMqttRunning()) {
     if (resolvedSession) mqttPublishTyping(resolvedSession, false);
     const payloadBytes = Buffer.byteLength(text, "utf8");
-    const r = mqttPublishText(resolvedSession ?? "global", text);
+    const r = mqttPublishText(resolvedSession ?? "global", text, undefined, flags);
     pushIds = { msgId: r.msgId, seq: r.seq > 0 ? r.seq : undefined };
     log(`[TRACE ${traceId}] published to pailot/${resolvedSession ?? "global"}/out (${payloadBytes} bytes)`);
     addTrace({ traceId, event: "published_text", sessionId: resolvedSession, content_preview: contentPreview });
