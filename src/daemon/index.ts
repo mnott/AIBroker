@@ -22,7 +22,7 @@ import { AdapterRegistry } from "./adapter-registry.js";
 import { registerCoreHandlers } from "./core-handlers.js";
 import { startTodoistWebhook } from "./todoist-webhook.js";
 import { startMailboxWatch } from "./mailbox-watch.js";
-import { startWsGateway, stopWsGateway, setScreenshotHandler, broadcastText, broadcastVoice, broadcastImage, handleMqttCommand, transcribeAndRoute, setVoiceBatchSession, liveSession, fallbackLiveSession } from "../adapters/pailot/gateway.js";
+import { startWsGateway, stopWsGateway, setScreenshotHandler, broadcastText, broadcastVoice, broadcastImage, handleMqttCommand, handleMeetingMessage, transcribeAndRoute, setVoiceBatchSession, liveSession, fallbackLiveSession } from "../adapters/pailot/gateway.js";
 import { recordSessions, successorOf } from "../core/session-history.js";
 import { startMqttBroker, stopMqttBroker, setMqttInboundHandler, mqttPublishTyping, getMqttClientCount, mqttPublishText, mqttPublishControl } from "../adapters/pailot/mqtt-broker.js";
 import { registerToken as apnsRegisterToken, sendPush as apnsSendPush } from "../apns/client.js";
@@ -539,6 +539,14 @@ export async function startDaemon(options?: {
       if (token) {
         apnsRegisterToken(token);
       }
+      return;
+    }
+
+    // Meeting mode — streamed STT chunks from the app. Dispatched before
+    // session validation; replies are text-only, flagged meeting:true.
+    if (type.startsWith("meeting_")) {
+      const line = await handleMeetingMessage({ type, ...payload } as Parameters<typeof handleMeetingMessage>[0]);
+      if (line) log(`[MQTT→Hub] ${line}`);
       return;
     }
 

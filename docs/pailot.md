@@ -556,6 +556,13 @@ aibpBridge.registerMobile("pailot", (aibpMsg) => {
 });
 ```
 
+## Meeting mode
+
+The app can stream a live meeting's audio in chunks; the hub transcribes each
+chunk and routes recognized turns to the session agent as they happen. See
+[Meeting Mode](pailot-meeting-mode.md) for the message types, transcript
+format, routing, and the text-only reply rule.
+
 ## Debug Logging
 
 Set `PAILOT_DEBUG=1` to enable verbose debug logging to `/tmp/pailot-ws-debug.log (name is historical)`. This logs:

@@ -22,6 +22,7 @@
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { mkdirSync } from "node:fs";
 import { writeFile, unlink } from "node:fs/promises";
 import { getAppDir } from "../../core/persistence.js";
 import { appendPrivate } from "../../core/private-file.js";
@@ -38,6 +39,28 @@ export interface MeetingMessage {
   reason?: string;
   lastSeq?: number;
   audioBase64?: string;
+}
+
+/** True for the four meeting_* wire message types (hub-side dispatch gate). */
+export function isMeetingMessage(type: unknown): boolean {
+  return typeof type === "string" && type.startsWith("meeting_");
+}
+
+/** Shared hub-side handler instance. Created lazily by the daemon's inbound path. */
+let sharedHandler: MeetingHandler | null = null;
+
+/** Return the singleton meeting handler, wiring it to the hub's real plumbing. */
+export function getSharedMeetingHandler(
+  routeToSession: (sessionId: string, text: string) => Promise<void> | void,
+  replyToApp: (sessionId: string, text: string, meetingId: string) => Promise<void> | void,
+): MeetingHandler {
+  if (!sharedHandler) sharedHandler = createMeetingHandler(routeToSession, replyToApp);
+  return sharedHandler;
+}
+
+/** Reset the singleton (tests). */
+export function resetSharedMeetingHandler(): void {
+  sharedHandler = null;
 }
 
 export interface MeetingDeps {
@@ -96,6 +119,11 @@ export class MeetingHandler {
     return join(getAppDir(), "meetings", `${safeId(meetingId)}.md`);
   }
 
+  /** Ensure the meetings directory exists before the first append. */
+  private ensureTranscriptDir(): void {
+    mkdirSync(join(getAppDir(), "meetings"), { recursive: true });
+  }
+
   /** Handle one inbound meeting_* message. Returns a log line or null. */
   async handle(msg: MeetingMessage): Promise<string | null> {
     const type = msg.type;
@@ -141,6 +169,7 @@ export class MeetingHandler {
         if (!text) return `[PAILot] meeting ${meetingId} seq ${msg.seq}: empty transcript — dropped`;
 
         const stamp = formatTime(ts);
+        this.ensureTranscriptDir();
         await this.deps.appendFile(this.transcriptPath(meetingId), `[${stamp}] ${text}\n`);
         await this.deps.routeToSession(sessionId, `[PAILot:meeting] ${text}`);
         await this.deps.replyToApp(sessionId, `[Meeting ${stamp}] ${text}`, meetingId);
@@ -153,6 +182,7 @@ export class MeetingHandler {
         const from = typeof msg.startedAt === "number" ? msg.startedAt : this.deps.now();
         const to = typeof msg.endedAt === "number" ? msg.endedAt : this.deps.now();
         const reason = typeof msg.reason === "string" && msg.reason.trim() ? msg.reason.trim() : "unspecified";
+        this.ensureTranscriptDir();
         await this.deps.appendFile(
           this.transcriptPath(meetingId),
           `[${formatTime(from)}-${formatTime(to)}] -- gap (${reason}) --\n`,
