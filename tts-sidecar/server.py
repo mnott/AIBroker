@@ -276,7 +276,8 @@ def main() -> None:
             if req_lang == "fr":
                 # Full Piper names ("fr_FR-tom-medium") route to Piper; Kokoro
                 # names (ff_siwis, f*) stay on Kokoro.
-                if re.fullmatch(r"fr_[A-Z]{2}-[a-z0-9_]+-[a-z_]+", voice.lower()):
+                # Piper names are case-sensitive on disk (fr_FR-…): match as given.
+                if re.fullmatch(r"fr_[A-Z]{2}-[a-z0-9_]+-[a-z_]+", voice.strip()):
                     try:
                         piper_voice(voice)
                         engine = "piper"
