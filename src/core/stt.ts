@@ -19,6 +19,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { resolveBin, resolveFfmpegBin, resolveWhisperBin } from "./bins.js";
+import { loadTtsConfig } from "../adapters/kokoro/backend-select.js";
 import { log } from "./log.js";
 import { readDebugSidecar, sttDebugEnabled, sttDebugDir, topLanguageProbs, writeDebugNote, type DebugDecode, type DebugLangProb } from "./stt-debug.js";
 
