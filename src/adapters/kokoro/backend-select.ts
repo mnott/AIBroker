@@ -50,10 +50,17 @@ export const TTS_CACHE_ROOT = (home: string) => join(home, ".cache", "aibroker-t
 export const venvDirFor = (home: string, b: TtsBackend) => join(TTS_CACHE_ROOT(home), `${b}-venv`);
 export const venvPythonFor = (home: string, b: TtsBackend) => join(venvDirFor(home, b), "bin", "python");
 
+/**
+ * Multilingual (de/pl) speech runs Piper inside the sidecar and resamples with
+ * scipy; both are declared explicitly so a fresh install gets them instead of
+ * silently falling back to English. mb adds ~120 MB for piper-tts + scipy.
+ */
+const MULTILINGUAL_PKGS = ["piper-tts", "scipy"];
+
 const PACKAGES: Record<Exclude<TtsBackend, "cpu">, { pkgs: string[]; mb: number }> = {
-  mlx: { pkgs: ["mlx-audio", "misaki[en]"], mb: 450 },
-  torch: { pkgs: ["torch", "kokoro", "misaki[en]", "soundfile"], mb: 2600 },
-  onnx: { pkgs: ["kokoro-onnx", "onnxruntime", "misaki[en]", "soundfile"], mb: 350 },
+  mlx: { pkgs: ["mlx-audio", "misaki[en]", ...MULTILINGUAL_PKGS], mb: 570 },
+  torch: { pkgs: ["torch", "kokoro", "misaki[en]", "soundfile", ...MULTILINGUAL_PKGS], mb: 2720 },
+  onnx: { pkgs: ["kokoro-onnx", "onnxruntime", "misaki[en]", "soundfile", ...MULTILINGUAL_PKGS], mb: 470 },
 };
 
 /** The steps to install a backend, as data. cpu needs nothing (bundled kokoro-js). */

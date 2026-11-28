@@ -323,6 +323,9 @@ describe("installPlan", () => {
       const p = installPlan(b, "/h");
       assert.equal(p.venvDir, `/h/.cache/aibroker-tts/${b}-venv`);
       assert.ok(p.packages.includes("misaki[en]"));
+      // de/pl speech needs Piper + scipy in every Python backend's venv.
+      assert.ok(p.packages.includes("piper-tts"), `${b} missing piper-tts`);
+      assert.ok(p.packages.includes("scipy"), `${b} missing scipy`);
       assert.ok(p.approxDownloadMB > 0);
       assert.deepEqual(p.steps.map((s) => s.label), ["create venv", "install packages", "download weights"]);
       assert.equal(p.steps[0].cmd, "uv");

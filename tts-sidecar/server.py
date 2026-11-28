@@ -254,7 +254,9 @@ def main() -> None:
             try:
                 req = json.loads(line)
                 text = str(req.get("text", ""))
-                voice = str(req.get("voice", "bm_fable"))
+                # The configured English voice (AIBROKER_TTS_VOICE_EN / AIBROKER_TTS_VOICE)
+                # is passed in by the daemon; this env default only applies if it was omitted.
+                voice = str(req.get("voice", os.environ.get("AIBROKER_DEFAULT_TTS_VOICE", "bm_fable")))
                 req_lang = str(req.get("lang", "en")).lower()
                 speed = float(req.get("speed", 1.0))
                 if not math.isfinite(speed) or speed <= 0:
@@ -281,7 +283,10 @@ def main() -> None:
                     engine = "piper"
                 except Exception as e:
                     warn_once(req_lang, f"piper unavailable for {req_lang} ({e}); falling back to English Kokoro")
-                    voice, lang = "bm_fable", "b"
+                    # Fall back to the configured English voice (env default set by the
+                    # daemon), not a hard-coded one.
+                    voice = os.environ.get("AIBROKER_DEFAULT_TTS_VOICE", "bm_fable")
+                    lang = lang_code(voice)
             try:
                 self.send({"ok": True, "sample_rate": sample_rate})
                 gap = int(sample_rate * 0.25)

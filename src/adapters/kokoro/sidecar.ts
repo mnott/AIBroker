@@ -216,8 +216,11 @@ export class SidecarSupervisor {
         out.fd = openSync(logFd, "a");
       } catch { /* log to stderr of the daemon instead */ }
 
+      // Tell the sidecar which English voice is configured (env resolution mirrors
+      // tts.ts DEFAULT_VOICE) so its piper→Kokoro fallback uses it, not a hard-coded name.
+      const defaultVoice = process.env.AIBROKER_TTS_VOICE_EN ?? process.env.AIBROKER_TTS_VOICE ?? "bm_fable";
       const proc = spawnFn(python, ["-I", script], {
-        env: { ...process.env, AIBROKER_TTS_SIDECAR_PORT: String(port), AIBROKER_TTS_BACKEND: backend },
+        env: { ...process.env, AIBROKER_TTS_SIDECAR_PORT: String(port), AIBROKER_TTS_BACKEND: backend, AIBROKER_DEFAULT_TTS_VOICE: defaultVoice },
         stdio: ["ignore", out.fd ?? "inherit", out.fd ?? "inherit"],
         detached: false,
       });
