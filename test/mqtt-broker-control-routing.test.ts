@@ -73,3 +73,43 @@ test("mqtt-bind: no token still binds network (warning), MQTT_BIND overrides", (
   assert.equal(resolveMqttBindHost("tok", undefined), undefined);
   assert.equal(resolveMqttBindHost("tok", "0.0.0.0"), "0.0.0.0");
 });
+
+/**
+ * UTF-8 integrity on the app -> hub TEXT path (worker/20261128-234829-69116).
+ * Root cause of the reported corruption ("Qualit?t"): mqtt_client's
+ * MqttClientPayloadBuilder.addString() writes UTF-16 code units — "ä" ships
+ * as the single byte 0xE4, which the hub's utf8 decode maps to U+FFFD.
+ * The app must publish with addUTF8String(); these tests pin the hub side:
+ * a valid utf8 payload must survive decode intact, and latin1-encoded bytes
+ * (the old app behaviour) must NOT round-trip — so any regression that
+ "re-latin1s" the wire is caught here.
+ */
+const UMLAUTS = "Qualität äöüß éèç ąęł";
+
+test("utf8 text payload decodes intact through handleInboundPublish", () => {
+  let received: Record<string, unknown> | undefined;
+  setMqttInboundHandler((_sessionId, _type, payload) => { received = payload; });
+
+  const wire = Buffer.from(JSON.stringify({ msgId: "u1", type: "text", sessionId: "s-1", content: UMLAUTS }), "utf8");
+  handleInboundPublish({ topic: "pailot/s-1/in", payload: wire }, client);
+
+  assert.ok(received, "text payload must reach the hub handler");
+  assert.equal(received!.content, UMLAUTS, "umlauts must survive utf8 decode byte-for-byte");
+});
+
+test("latin1-encoded payload (old addString behaviour) corrupts umlauts — proves wire must be utf8", () => {
+  let received: Record<string, unknown> | undefined;
+  setMqttInboundHandler((_sessionId, _type, payload) => { received = payload; });
+
+  // Simulate the broken app encode: UTF-16 code units written as raw bytes.
+  const json = JSON.stringify({ msgId: "u2", type: "text", sessionId: "s-1", content: UMLAUTS });
+  const broken = Buffer.alloc(json.length);
+  for (let i = 0; i < json.length; i++) broken[i] = json.charCodeAt(i) & 0xff;
+
+  handleInboundPublish({ topic: "pailot/s-1/in", payload: broken }, client);
+
+  assert.ok(received, "broken payload must still be dispatched");
+  const content = received!.content as string;
+  assert.notEqual(content, UMLAUTS, "latin1 wire bytes must NOT round-trip (guards the app-side fix)");
+  assert.ok(content.includes("Qualit�"), 'the reported corruption: "ä" -> U+FFFD');
+});
