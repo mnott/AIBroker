@@ -1,0 +1,195 @@
+/**
+ * PAILot meeting mode: hub-side handler for streamed meeting audio.
+ *
+ * Wire contract (app → hub, on the session's inbound channel):
+ *   {type:"meeting_start", meetingId, sessionId, startedAt}
+ *   {type:"meeting_chunk", meetingId, seq, startedAt, durationMs, audio:<base64 16kHz mono 16-bit WAV>, sessionId}
+ *   {type:"meeting_gap",   meetingId, startedAt, endedAt, reason, sessionId}
+ *   {type:"meeting_stop",  meetingId, sessionId, lastSeq}
+ *
+ * Hub → app: ordinary text messages prefixed `[Meeting HH:MM:SS] `, flagged
+ * `meeting:true` + `meetingId`. Text only — never audio/TTS.
+ * Hub → session agent: one message per recognized turn, prefixed
+ * `[PAILot:meeting] `. Per-turn (not batched until stop): lowest latency, and
+ * the agent can react mid-meeting; batching would delay every turn to the end.
+ * On stop: `"[PAILot:meeting] ended, transcript: <path>"`.
+ *
+ * Transcript: `<appDir>/meetings/<meetingId>.md`, append-only, lines
+ * `[HH:MM:SS] text` and `[HH:MM:SS-HH:MM:SS] -- gap (reason) --`. Out-of-order
+ * chunks are appended in arrival order with their own timestamps.
+ */
+
+import { randomBytes } from "node:crypto";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { writeFile, unlink } from "node:fs/promises";
+import { getAppDir } from "../../core/persistence.js";
+import { appendPrivate } from "../../core/private-file.js";
+import { transcribeFile, noSpeechReply, isHallucination, cleanTranscript, type SttResult } from "../../core/stt.js";
+
+export interface MeetingMessage {
+  type?: string;
+  meetingId?: string;
+  sessionId?: string;
+  seq?: number;
+  startedAt?: number;
+  endedAt?: number;
+  durationMs?: number;
+  reason?: string;
+  lastSeq?: number;
+  audioBase64?: string;
+}
+
+export interface MeetingDeps {
+  /** Recognize a WAV buffer → text ("" when empty/no-speech/hallucination). */
+  transcribe: (wav: Buffer) => Promise<string>;
+  /** Append raw text to the transcript file for this meeting. */
+  appendFile: (path: string, data: string) => Promise<void>;
+  /** Route recognized text to the session agent (one message per turn). */
+  routeToSession: (sessionId: string, text: string) => Promise<void> | void;
+  /** Reply to the app. Text only — implementations must not synthesize audio. */
+  replyToApp: (sessionId: string, text: string, meetingId: string) => Promise<void> | void;
+  now: () => number;
+}
+
+/** Default transcribe: temp-file → whisper.cpp path used by voice, language auto, no restriction. */
+export async function defaultTranscribe(wav: Buffer): Promise<string> {
+  const tmp = join(tmpdir(), `pailot-meeting-${randomBytes(6).toString("hex")}.wav`);
+  let res: SttResult;
+  try {
+    await writeFile(tmp, wav);
+    res = await transcribeFile(tmp);
+  } finally {
+    await unlink(tmp).catch(() => {});
+  }
+  if (res.noSpeech) return "";
+  const cleaned = cleanTranscript(res.text ?? "");
+  if (!cleaned || isHallucination(cleaned)) return "";
+  return cleaned;
+}
+
+function pad(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+/** Local HH:MM:SS from epoch ms. */
+export function formatTime(ms: number): string {
+  const d = new Date(ms);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function safeId(id: string): string {
+  return id.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 128) || "meeting";
+}
+
+export class MeetingHandler {
+  private deps: MeetingDeps;
+  /** (meetingId, seq) already processed — idempotent against app retries. */
+  private seen = new Set<string>();
+  private active = new Map<string, { sessionId: string; startedAt?: number }>();
+
+  constructor(deps: MeetingDeps) {
+    this.deps = deps;
+  }
+
+  transcriptPath(meetingId: string): string {
+    return join(getAppDir(), "meetings", `${safeId(meetingId)}.md`);
+  }
+
+  /** Handle one inbound meeting_* message. Returns a log line or null. */
+  async handle(msg: MeetingMessage): Promise<string | null> {
+    const type = msg.type;
+    if (!type || !type.startsWith("meeting_")) return null;
+
+    const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : "";
+    if (!sessionId) return "[PAILot] meeting: missing sessionId — dropped";
+
+    switch (type) {
+      case "meeting_start": {
+        const meetingId = typeof msg.meetingId === "string" ? msg.meetingId : "";
+        if (!meetingId) return "[PAILot] meeting_start: missing meetingId — dropped";
+        this.active.set(meetingId, {
+          sessionId,
+          startedAt: typeof msg.startedAt === "number" ? msg.startedAt : this.deps.now(),
+        });
+        return `[PAILot] meeting ${meetingId} started (session ${sessionId})`;
+      }
+
+      case "meeting_chunk": {
+        const meetingId = typeof msg.meetingId === "string" ? msg.meetingId : "";
+        if (!meetingId || !msg.audioBase64) return "[PAILot] meeting_chunk: missing meetingId/audio — dropped";
+        if (typeof msg.seq !== "number") return "[PAILot] meeting_chunk: missing seq — dropped";
+
+        const key = `${meetingId}:${msg.seq}`;
+        if (this.seen.has(key)) return `[PAILot] meeting ${meetingId} seq ${msg.seq}: duplicate — ignored`;
+        this.seen.add(key);
+
+        let wav: Buffer;
+        try {
+          wav = Buffer.from(msg.audioBase64, "base64");
+        } catch {
+          return `[PAILot] meeting ${meetingId} seq ${msg.seq}: bad audio — dropped`;
+        }
+
+        const ts = typeof msg.startedAt === "number" ? msg.startedAt : this.deps.now();
+        let text = "";
+        try {
+          text = await this.deps.transcribe(wav);
+        } catch (e) {
+          return `[PAILot] meeting ${meetingId} seq ${msg.seq}: transcribe failed: ${e instanceof Error ? e.message : String(e)}`;
+        }
+        if (!text) return `[PAILot] meeting ${meetingId} seq ${msg.seq}: empty transcript — dropped`;
+
+        const stamp = formatTime(ts);
+        await this.deps.appendFile(this.transcriptPath(meetingId), `[${stamp}] ${text}\n`);
+        await this.deps.routeToSession(sessionId, `[PAILot:meeting] ${text}`);
+        await this.deps.replyToApp(sessionId, `[Meeting ${stamp}] ${text}`, meetingId);
+        return `[PAILot] meeting ${meetingId} seq ${msg.seq}: routed "${text}"`;
+      }
+
+      case "meeting_gap": {
+        const meetingId = typeof msg.meetingId === "string" ? msg.meetingId : "";
+        if (!meetingId) return "[PAILot] meeting_gap: missing meetingId — dropped";
+        const from = typeof msg.startedAt === "number" ? msg.startedAt : this.deps.now();
+        const to = typeof msg.endedAt === "number" ? msg.endedAt : this.deps.now();
+        const reason = typeof msg.reason === "string" && msg.reason.trim() ? msg.reason.trim() : "unspecified";
+        await this.deps.appendFile(
+          this.transcriptPath(meetingId),
+          `[${formatTime(from)}-${formatTime(to)}] -- gap (${reason}) --\n`,
+        );
+        return `[PAILot] meeting ${meetingId}: gap ${formatTime(from)}-${formatTime(to)} (${reason})`;
+      }
+
+      case "meeting_stop": {
+        const meetingId = typeof msg.meetingId === "string" ? msg.meetingId : "";
+        if (!meetingId) return "[PAILot] meeting_stop: missing meetingId — dropped";
+        this.active.delete(meetingId);
+        // Drop the dedup set for this meeting so a reused id starts clean.
+        for (const k of this.seen) {
+          if (k.startsWith(`${meetingId}:`)) this.seen.delete(k);
+        }
+        const path = this.transcriptPath(meetingId);
+        await this.deps.routeToSession(sessionId, `[PAILot:meeting] ended, transcript: ${path}`);
+        await this.deps.replyToApp(sessionId, `[Meeting ended] transcript: ${path}`, meetingId);
+        return `[PAILot] meeting ${meetingId} stopped (lastSeq ${msg.lastSeq ?? "?"}) → ${path}`;
+      }
+
+      default:
+        return `[PAILot] unknown meeting type "${type}" — dropped`;
+    }
+  }
+}
+
+/** Default deps wired to the hub's real plumbing. */
+export function createMeetingHandler(
+  routeToSession: (sessionId: string, text: string) => Promise<void> | void,
+  replyToApp: (sessionId: string, text: string, meetingId: string) => Promise<void> | void,
+): MeetingHandler {
+  return new MeetingHandler({
+    transcribe: defaultTranscribe,
+    appendFile: async (path, data) => { await appendPrivate(path, data); },
+    routeToSession,
+    replyToApp,
+    now: () => Date.now(),
+  });
+}
