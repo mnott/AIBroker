@@ -14,7 +14,7 @@ import { join } from "node:path";
 
 import { log } from "../../core/log.js";
 import { resolveFfmpegBin } from "../../core/bins.js";
-import { sidecarSupervisor, streamSidecar, resolveBackend } from "./sidecar.js";
+import { sidecarSupervisor, streamSidecar, resolveBackend, SIDECAR_WAIT_MS } from "./sidecar.js";
 import { detectLanguage, type SpeakLang } from "./lang-detect.js";
 import { selectSidecarVoice, voiceFitsLanguage } from "./voice-select.js";
 
@@ -356,7 +356,24 @@ export async function* synthesizeSentences(
   }
 
   // Try the Metal sidecar first; on any failure fall back to CPU for what is left.
-  const port = await sidecarSupervisor.currentPort();
+  let port = await sidecarSupervisor.currentPort();
+
+  // A spawned-but-still-warming sidecar must not lose the request to the
+  // English-only CPU path: live bug 2026-11-28, a German reply requested ~1 s
+  // after `aibroker restart` was spoken by kokoro-js because the Metal sidecar
+  // had not opened its port yet. Wait for readiness (bounded); fall back at
+  // once only when no sidecar is pending (absent or failed).
+  if (port === null && resolveBackend() !== "cpu" && await sidecarSupervisor.pending()) {
+    log(`TTS: waiting up to ${SIDECAR_WAIT_MS / 1000}s for the Metal sidecar to become ready`);
+    const deadline = Date.now() + SIDECAR_WAIT_MS;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw new Error("TTS: synthesis aborted");
+      port = await sidecarSupervisor.currentPort();
+      if (port !== null) break;
+      await new Promise<void>((r) => setTimeout(r, 250));
+    }
+  }
+
   if (port !== null && resolveBackend() !== "cpu") {
     try {
       let served = 0;
@@ -385,6 +402,10 @@ export async function* synthesizeSentences(
   }
 
   // CPU fallback: kokoro-js only speaks English, so always use an English voice.
+  // Never speak a foreign language silently on this path — say so once.
+  if (lang !== "en") {
+    log(`TTS: ${lang} could not be spoken — Metal sidecar unavailable; used English CPU voice`);
+  }
   await ensureInitialized();
   const cpuVoice = resolveVoice(callerVoice ?? DEFAULT_VOICE);
   for (const s of sentences) {
