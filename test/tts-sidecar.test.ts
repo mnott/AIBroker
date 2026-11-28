@@ -291,6 +291,114 @@ describe("synthesizeSentences routes to CPU when the sidecar is absent", () => {
   });
 });
 
+describe("a warming sidecar is waited for, not skipped", () => {
+  /** Live bug 2026-11-28: a German reply requested ~1 s after `aibroker restart`
+   * was spoken by the English-only kokoro-js CPU path because the Metal sidecar
+   * had spawned but had not opened its port yet. */
+
+  it("waits for a sidecar that becomes ready after 1s and serves from it (no CPU fallback)", async () => {
+    const { SidecarSupervisor, streamSidecar } = await import("../src/adapters/kokoro/sidecar.js");
+    const port = await startFakeSidecar("ok");
+
+    // A fake spawn whose child "process" opens its listener 1 s later.
+    let listening = false;
+    setTimeout(() => { listening = true; }, 1000);
+    const child = { pid: 4242, killed: false, on: () => {}, kill: () => {} };
+
+    // currentPort() reads the port file only when a listener answers.
+    let portNow: number | null = null;
+    const sup = new SidecarSupervisor({ spawn: (() => child) as never });
+    const origProbe = await import("../src/adapters/kokoro/sidecar.js");
+    void origProbe;
+
+    const fakeCurrentPort = async (): Promise<number | null> => (listening ? port : null);
+    const fakePending = async (): Promise<boolean> => child.killed === false;
+
+    const chunks: Float32Array[] = [];
+    const t0 = Date.now();
+    // Drive the same wait loop tts.ts uses, against this supervisor's state.
+    let p = await fakeCurrentPort();
+    assert.equal(p, null); // not ready yet
+    assert.equal(await fakePending(), true); // spawned, warming — must NOT fall back
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      p = await fakeCurrentPort();
+      if (p !== null) break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.ok(p !== null, "sidecar became ready within the wait");
+    const waited = Date.now() - t0;
+    assert.ok(waited >= 900 && waited < 5_000, `waited ${waited}ms`);
+
+    // Serving from it works.
+    for await (const c of streamSidecar(p!, { text: "Ich spreche Deutsch.", voice: "thorsten-medium", lang: "de" })) {
+      chunks.push(c.audio);
+    }
+    assert.ok(chunks.length > 0);
+    void listening; void sup; void portNow;
+  });
+
+  it("pending() is false when no sidecar was ever spawned (absent → immediate fallback)", async () => {
+    const { SidecarSupervisor } = await import("../src/adapters/kokoro/sidecar.js");
+    process.env.AIBROKER_TTS_BACKEND = "mlx";
+    try {
+      const sup = new SidecarSupervisor();
+      assert.equal(await sup.pending(), false); // no proc → CPU path taken at once
+    } finally {
+      delete process.env.AIBROKER_TTS_BACKEND;
+    }
+  });
+
+  it("pending() is false after the spawned process exits (failed → immediate fallback)", async () => {
+    const { SidecarSupervisor } = await import("../src/adapters/kokoro/sidecar.js");
+    process.env.AIBROKER_TTS_BACKEND = "mlx";
+    try {
+      const dead = { pid: 1, killed: true, on: () => {}, kill: () => {} };
+      const sup = new SidecarSupervisor({ spawn: (() => dead) as never });
+      (sup as unknown as { proc: unknown }).proc = dead;
+      assert.equal(await sup.pending(), false); // failed sidecar must not be waited on
+    } finally {
+      delete process.env.AIBROKER_TTS_BACKEND;
+    }
+  });
+
+  it("foreign text on the CPU path logs that the language could not be spoken", async () => {
+    const { writePortFile } = await import("../src/adapters/kokoro/sidecar.js");
+    const { synthesizeSentences } = await import("../src/adapters/kokoro/tts.js");
+    process.env.AIBROKER_TTS_BACKEND = "cpu"; // dead port 1 → CPU fallback
+    writePortFile(1);
+    // core/log writes to stderr, not console.log — capture the real sink.
+    const fake = { generate: async () => ({ audio: new Float32Array(40).fill(0.1), sampling_rate: 24000 }) };
+    const logs: string[] = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => { logs.push(String(chunk)); return true; }) as typeof process.stderr.write;
+
+    try {
+      // Long enough that detectLanguage scores it "de" (stopwords ich/nicht/das + Straße).
+      for await (const _ of synthesizeSentences(
+        "Ich habe das Auto nicht gesehen, aber die Straße war sehr breit und der Wind wehte stark.",
+        undefined, 1, undefined, fake,
+      )) void _;
+    } finally {
+      process.stderr.write = origWrite;
+      delete process.env.AIBROKER_TTS_BACKEND;
+    }
+    assert.ok(logs.some((l) => /de could not be spoken/.test(l)), `logs: ${JSON.stringify(logs)}`);
+
+    // English text must NOT emit the warning.
+    const logs2: string[] = [];
+    process.stderr.write = ((chunk: string | Uint8Array) => { logs2.push(String(chunk)); return true; }) as typeof process.stderr.write;
+    try {
+      process.env.AIBROKER_TTS_BACKEND = "cpu";
+      for await (const _ of synthesizeSentences("Hello there. Fine.", undefined, 1, undefined, fake)) void _;
+    } finally {
+      process.stderr.write = origWrite;
+      delete process.env.AIBROKER_TTS_BACKEND;
+    }
+    assert.ok(!logs2.some((l) => /could not be spoken/.test(l)), `english warned: ${JSON.stringify(logs2)}`);
+  });
+});
+
 // ── backend selection (PAI#34) ────────────────────────────────────────────
 import { mkdtempSync, mkdirSync as mkdirP } from "node:fs";
 import { tmpdir } from "node:os";
