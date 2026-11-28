@@ -523,6 +523,18 @@ export interface ManagedSession {
   /** When a handover was asked for, so a silent session can be given up on. */
   handoverAskedAt?: number;
   /**
+   * Missed handover asks in the CURRENT episode, and when the operator was
+   * last told about one. Live 2026-11-28: Capgemini ran a goal continuously,
+   * so every ~6-minute ask failed, and each failure buzzed the phone — 34
+   * identical pushes in twenty minutes. The miss itself is logged every cycle;
+   * the notification is once at the first miss of an episode, then at most
+   * hourly while it persists, and once when the handover finally lands (see
+   * handoverMissed()). Cleared on landing.
+   */
+  handoverMisses?: number;
+  /** When the operator was last alerted about a missed handover for this session. */
+  handoverMissedAt?: number;
+  /**
    * The last handover the hook delivered for this session — its marker's
    * fingerprint and the time it landed. The hook path is un-gated by design
    * (a busy session is never idle), so without this clock a session that
@@ -1742,6 +1754,30 @@ function alert(m: ManagedSession, what: string): void {
   alertOperator(`${m.name} — ${what}`);
 }
 
+/** How long between re-alerts about a handover episode that keeps missing. */
+const HANDOVER_MISS_REALERT_MS = 60 * 60_000;
+
+/**
+ * Record a missed handover ask: log it every cycle, notify the operator once
+ * per episode and then at most hourly while it persists.
+ *
+ * Live 2026-11-28: Capgemini ran a goal continuously, so the hook ask was
+ * ignored every ~6 minutes and each miss buzzed the phone — 34 identical
+ * pushes in twenty minutes, and the operator could not tell one episode from
+ * thirty-four. The miss is real and must stay in the log every time; what the
+ * phone needs is the first one, a heartbeat while it persists, and the close.
+ */
+export function handoverMissed(m: ManagedSession, what: string, now: number): void {
+  m.handoverMisses = (m.handoverMisses ?? 0) + 1;
+  const due = m.handoverMissedAt === undefined || now - m.handoverMissedAt >= HANDOVER_MISS_REALERT_MS;
+  if (due) {
+    m.handoverMissedAt = now;
+    alert(m, `${what}${m.handoverMisses > 1 ? ` (${m.handoverMisses} missed asks in this episode)` : ""}`);
+  } else {
+    logOnly(m, `${what} (${m.handoverMisses} missed asks in this episode; operator notified ${Math.round((now - m.handoverMissedAt!) / 60_000)} min ago — not re-alerting)`);
+  }
+}
+
 /** The window the "N armings in N min" figure covers. The report is asked-for
  *  only (see managerReportText); this is the count's span, not a send timer. */
 const REPORT_EVERY_MS = 30 * 60_000;
@@ -2376,10 +2412,17 @@ export function measuredCompactForProject(
  * per-tick log line, because a number nobody can trace back to a source is a
  * number nobody can debug when it is wrong again.
  */
-function compactionReading(m: ManagedSession, pid: string | null, file: string | null | undefined): { effectiveK: number; label: string } {
+export function compactionReading(
+  m: ManagedSession,
+  pid: string | null,
+  file: string | null | undefined,
+  overridePct?: number | null,
+): { effectiveK: number; label: string } {
   const windowK = m.contextWindowK ?? 1000;
   const measured = file ? measuredCompactForProject(file, windowK) : undefined;
-  const override = readOverridePct(pid);
+  // `undefined` reads the real override (live path); a test passes a number to
+  // pin it, or null to pin "no override" without touching settings.json.
+  const override = overridePct === undefined ? readOverridePct(pid) : overridePct === null ? undefined : { pct: overridePct, source: "test" };
   const effectiveK = effectiveCompactK({ windowK, overridePct: override?.pct, measuredK: measured?.k });
 
   let label: string;
@@ -2390,6 +2433,28 @@ function compactionReading(m: ManagedSession, pid: string | null, file: string |
   } else if (measured) {
     const vals = measured.events.map((e) => e.preTokens.toLocaleString("en-US")).join(" / ");
     label = `measured: min of ${measured.events.length} event${measured.events.length > 1 ? "s" : ""} ${vals} ${measured.source === "own" ? "in this session" : "across this project's same-model, same-window transcripts"}`;
+    // A small-window transcript in a large-window project used to be trusted
+    // as the trigger here: live 2026-11-28, Capgemini (1M window) read its
+    // trigger as ~259k from one 258,845-token event and asked for handovers
+    // every ~6 minutes all afternoon. The windowClass filter above is a
+    // coarse guard (SMALL_WINDOW_MAX_K = 300); this is the precise one: an
+    // event below half of THIS session's known window cannot be its trigger,
+    // whatever class bucket it landed in. Dropping it re-derives effectiveK
+    // from the configured/assumed value rather than trusting the outlier.
+    const kept = measured.events.filter((e) => e.preTokens >= windowK * 500);
+    if (kept.length < measured.events.length) {
+      label += ` — dropped ${measured.events.length - kept.length} event${measured.events.length - kept.length > 1 ? "s" : ""} far below this session's ${windowK.toLocaleString("en-US")}k window (under half of it, so not a compaction of this session)`;
+      if (!kept.length) {
+        const configured = effectiveCompactK({ windowK, overridePct: override?.pct });
+        label += `; trigger from ${override ? `${override.source} override=${override.pct}` : `assumed ${ASSUMED_OVERRIDE_PCT}`} instead`;
+        return { effectiveK: configured, label };
+      }
+      // Partial drop: re-derive the trigger from the kept events only, so a
+      // surviving outlier cannot set the number (effectiveCompactK still
+      // trusts measurements downwards only).
+      const keptK = Math.round(Math.min(...kept.map((e) => e.preTokens)) / 1000);
+      return { effectiveK: effectiveCompactK({ windowK, overridePct: override?.pct, measuredK: keptK }), label };
+    }
   } else if (override) {
     label = `${override.source} override=${override.pct}`;
   } else {
@@ -4798,6 +4863,12 @@ async function tick(now = Date.now()): Promise<void> {
          * unless somebody asks for it by name.
          */
         log(`[manage] ${m.name} handover written (${m.handoverAskedPath ?? "project TODO Continue section"} changed)`);
+        // The episode this session was being nagged about is over: say so once.
+        if (m.handoverMisses !== undefined && m.handoverMisses > 0) {
+          alert(m, `handover landed after ${m.handoverMisses} missed ask${m.handoverMisses > 1 ? "s" : ""} — the session is back on track`);
+        }
+        delete m.handoverMisses;
+        delete m.handoverMissedAt;
         try { unlinkSync(handoverMarkerPath(m.sessionId)); } catch { /* already consumed */ }
         logOnly(m, "handover written — leaving the session to compact on its own rather than clearing it");
         m.handoverDoneAt = now;
@@ -4920,7 +4991,8 @@ async function tick(now = Date.now()): Promise<void> {
         continue;
       }
       if (now - m.handoverAskedAt > HANDOVER_GRACE_MS) {
-        alert(m, "asked for a handover and did not get one — NOT clearing, the session keeps its context");
+        // NOTIFICATION, once per episode — see handoverMissed().
+        handoverMissed(m, "asked for a handover and did not get one — NOT clearing, the session keeps its context", now);
         try { unlinkSync(handoverMarkerPath(m.sessionId)); } catch { /* consumed already */ }
         delete m.handoverAskedAt;
         delete m.handoverWas;
@@ -4952,6 +5024,12 @@ async function tick(now = Date.now()): Promise<void> {
       const hookWrote = fileFingerprint(m.hookAskedPath) !== (m.hookWas ?? "");
       if (hookWrote) {
         log(`[manage] ${m.name} handover written via hook (${m.hookAskedPath} changed)`);
+        // The episode this session was being nagged about is over: say so once.
+        if (m.handoverMisses !== undefined && m.handoverMisses > 0) {
+          alert(m, `handover landed after ${m.handoverMisses} missed ask${m.handoverMisses > 1 ? "s" : ""} — the session is back on track`);
+        }
+        delete m.handoverMisses;
+        delete m.handoverMissedAt;
         try { unlinkSync(handoverMarkerPath(m.sessionId)); } catch { /* consumed already */ }
         m.handoverDoneAt = now;
         m.handoverDoneK = (await contextK(m)) ?? undefined;
@@ -4965,7 +5043,8 @@ async function tick(now = Date.now()): Promise<void> {
       } else if (now - m.hookAskedAt > HANDOVER_GRACE_MS) {
         // The hook asked and nothing was written: give up on it the same way
         // a typed ask is given up on, so the clock stops counting forever.
-        alert(m, "asked for a handover via hook and did not get one — NOT clearing, the session keeps its context");
+        // NOTIFICATION, once per episode — see handoverMissed().
+        handoverMissed(m, "asked for a handover via hook and did not get one — NOT clearing, the session keeps its context", now);
         try { unlinkSync(handoverMarkerPath(m.sessionId)); } catch { /* consumed already */ }
         delete m.hookAskedAt;
         delete m.hookWas;
