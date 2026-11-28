@@ -28,9 +28,6 @@ export const PORT_FILE = join(homedir(), ".aibroker", "tts-sidecar.port");
 
 const CONNECT_TIMEOUT_MS = 2_000;
 
-/** How long tts.ts waits for a spawned-but-not-yet-ready sidecar before the CPU fallback. */
-export const SIDECAR_WAIT_MS = 15_000;
-
 /**
  * Which backend serves speech. Order: AIBROKER_TTS_BACKEND (explicit, honored as
  * given) > backend stored by `aibroker setup` > legacy mlx venv. A stored or
@@ -261,19 +258,6 @@ export class SidecarSupervisor {
     const filePort = readPortFile();
     if (filePort !== null && await probeSidecar(filePort)) return filePort;
     return null;
-  }
-
-  /**
-   * A sidecar is up, or a process we spawned is still warming it up. Used by
-   * tts.ts to decide whether waiting for readiness beats an immediate CPU
-   * fallback: live bug 2026-11-28 — a German reply requested ~1 s after the
-   * daemon spawned the sidecar fell back to English-only kokoro-js, because
-   * currentPort() saw no listener yet. Absent (no venv) or failed (spawn
-   * timed out / exited) is false, so those still fall back at once.
-   */
-  async pending(): Promise<boolean> {
-    if (resolveBackend() === "cpu") return false;
-    return this.proc !== null && !this.proc.killed;
   }
 
   stop(): void {
