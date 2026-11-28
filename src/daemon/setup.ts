@@ -510,8 +510,11 @@ export function uninstall(s: Sys, opts: Opts, say: Say = console.log): number {
   return a.fails;
 }
 
+/** Flags that take a value: the token after them is the value, not an option. */
+const VALUE_FLAGS = ["--tts-langs", "--tts-voice-en", "--tts-voice-de", "--tts-voice-fr", "--tts-voice-pl"];
+
 const FLAGS = {
-  setup: ["--no-service", "--no-mcp", "--no-hooks", "--no-tts", "--yes", "--dry-run", "--force"],
+  setup: ["--no-service", "--no-mcp", "--no-hooks", "--no-tts", "--yes", "--dry-run", "--force", ...VALUE_FLAGS],
   uninstall: ["--no-service", "--no-mcp", "--no-hooks", "--dry-run", "--purge"],
 };
 
@@ -520,58 +523,173 @@ export const usage = (cmd: keyof typeof FLAGS) => `usage: aibroker ${cmd} [${FLA
 /** Help or a bad flag ends the command before anything is touched; returns the exit code, or null to proceed. */
 export function checkArgs(cmd: keyof typeof FLAGS, argv: string[], say: Say = console.log): number | null {
   if (argv.includes("--help") || argv.includes("-h")) { say(usage(cmd)); return 0; }
-  const bad = argv.find((a) => !FLAGS[cmd].includes(a));
-  if (bad === undefined) return null;
-  say(`unknown option: ${bad}`);
-  say(usage(cmd));
-  return 1;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (VALUE_FLAGS.some((f) => a === f)) {
+      const val = argv[i + 1];
+      if (val === undefined || val.startsWith("-")) { say(`missing value for ${a}`); say(usage(cmd)); return 1; }
+      i++; // the value is not an option
+      continue;
+    }
+    if (!FLAGS[cmd].includes(a)) { say(`unknown option: ${a}`); say(usage(cmd)); return 1; }
+  }
+  return null;
 }
+
+import { buildRegistry } from "../adapters/kokoro/voice-registry.js";
+import { downloadPiperVoices } from "../adapters/kokoro/backend-select.js";
+import { defaultLanguages, ensureEnglish, parseLangsFlag, parseVoiceFlags, pickVoice, piperVoicesToDownload, withLanguages, type LanguageSelection } from "../adapters/kokoro/tts-languages.js";
 
 export interface TtsStepDeps extends InstallDeps {
   /** Ask a yes/no question; true = yes. */
   confirm(question: string): Promise<boolean>;
+  /** Ask an open question; "" means "use the default". */
+  ask(question: string): Promise<string>;
+  /** Speak a short sample through the local playback queue (setup preview). */
+  speak?(text: string, voice: string): Promise<void>;
+  /** Fetch one file from Hugging Face (Piper voices); injectable for tests. */
+  fetch?(url: string): Promise<ArrayBuffer>;
+  /** System locale (LANG/LC_ALL), e.g. "de_DE.UTF-8". */
+  locale?: string;
   interactive: boolean;
 }
 
 /**
- * TTS backend step: detect, show backend + download size, ask once, install,
- * measure, store. Skipped by --no-tts and --dry-run; --yes (or a non-interactive
- * shell with --yes) answers for the user. Never fails setup: a bad install
- * falls back to the cpu path and says why.
+ * TTS step: detect the backend, install it, then ask which languages to speak
+ * and understand and which voice speaks each one (with an optional local audio
+ * sample before choosing). Downloads only the Piper voices actually chosen.
+ * Everything lands in ~/.aibroker/tts.json; env keys still override at runtime.
+ * Skipped by --no-tts; --dry-run prints the plan and choices, writes nothing;
+ * --yes (or a non-interactive shell) takes defaults; --tts-langs / --tts-voice-<lang>
+ * answer non-interactively. Never fails setup: a bad install falls back to cpu.
  */
 export async function ttsStep(s: Sys, argv: string[], deps: TtsStepDeps, say: Say = console.log): Promise<void> {
   say("tts:");
   if (argv.includes("--no-tts")) return say("  skipped (--no-tts)");
+  const dry = argv.includes("--dry-run");
+  const yes = argv.includes("--yes");
   const backend = detectBackend({ platform: s.platform, arch: process.arch, env: s.env, hasCmd: (c) => s.which(c) !== null });
   const plan = installPlan(backend, s.home);
-  if (!plan.steps.length) {
-    if (!argv.includes("--dry-run")) saveTtsConfig(s.home, { backend, firstAudioMs: null, installedAt: new Date().toISOString() });
-    return say(`  backend ${backend}: bundled kokoro-js, nothing to install`);
+
+  if (plan.steps.length) {
+    say(`  backend ${backend}: ~${plan.approxDownloadMB} MB download into ${plan.venvDir}`);
+    if (dry) { for (const x of plan.steps) say(`  would run (${x.label}): ${[x.cmd, ...x.args].join(" ")}`); }
+    else {
+      const stored = loadTtsConfig(s.home);
+      if (stored?.backend === backend && !argv.includes("--force")) {
+        say(`  already installed (first audio ${stored.firstAudioMs ?? "?"} ms)`);
+      } else {
+        if (!yes && !deps.interactive) { say("  skipped (not interactive; rerun with --yes)"); return; }
+        if (!yes && !(await deps.confirm(`  Install the ${backend} voice backend (~${plan.approxDownloadMB} MB)? [y/N] `))) { say("  skipped"); return; }
+        const r = await runInstall(plan, deps);
+        saveTtsConfig(s.home, { backend: r.backend, firstAudioMs: r.firstAudioMs, installedAt: r.installedAt });
+        if (r.error) say(`  install failed, using cpu: ${r.error}`);
+        else say(`  ${r.backend} ready, first audio ${r.firstAudioMs} ms`);
+      }
+    }
+  } else {
+    if (!dry) saveTtsConfig(s.home, { backend, firstAudioMs: null, installedAt: new Date().toISOString() });
+    say(`  backend ${backend}: bundled kokoro-js, nothing to install`);
   }
-  say(`  backend ${backend}: ~${plan.approxDownloadMB} MB download into ${plan.venvDir}`);
-  if (argv.includes("--dry-run")) { for (const x of plan.steps) say(`  would run (${x.label}): ${[x.cmd, ...x.args].join(" ")}`); return; }
+
+  // ── languages + voices ────────────────────────────────────────────────
+  const reg = buildRegistry(s.home);
   const stored = loadTtsConfig(s.home);
-  if (stored?.backend === backend && !argv.includes("--force")) return say(`  already installed (first audio ${stored.firstAudioMs ?? "?"} ms)`);
-  const yes = argv.includes("--yes");
-  if (!yes && !deps.interactive) return say("  skipped (not interactive; rerun with --yes)");
-  if (!yes && !(await deps.confirm(`  Install the ${backend} voice backend (~${plan.approxDownloadMB} MB)? [y/N] `))) return say("  skipped");
-  const r = await runInstall(plan, deps);
-  saveTtsConfig(s.home, { backend: r.backend, firstAudioMs: r.firstAudioMs, installedAt: r.installedAt });
-  if (r.error) say(`  install failed, using cpu: ${r.error}`);
-  else say(`  ${r.backend} ready, first audio ${r.firstAudioMs} ms`);
+  const langsFromFlags = parseLangsFlag(argv);
+  const voiceFlags = parseVoiceFlags(argv);
+  let langs: string[];
+  if (langsFromFlags) {
+    langs = langsFromFlags;
+    say(`  languages: ${langs.join(", ")} (--tts-langs)`);
+  } else if (stored?.languages?.length) {
+    const def = stored.languages.join(", ");
+    const ans = yes || !deps.interactive ? "" : await deps.ask(`  Speak/understand which languages? [${def}] (comma list, Enter keeps) `);
+    langs = ensureEnglish(ans.trim() ? ans.split(",").map((x) => x.trim().toLowerCase()) : stored.languages);
+  } else {
+    const def = defaultLanguages(deps.locale ?? process.env.LC_ALL ?? process.env.LANG).join(", ");
+    const ans = yes || !deps.interactive ? "" : await deps.ask(`  Speak/understand which languages? [${def}] (comma list, Enter keeps) `);
+    langs = ensureEnglish(ans.trim() ? ans.split(",").map((x) => x.trim().toLowerCase()) : defaultLanguages(deps.locale ?? process.env.LC_ALL ?? process.env.LANG));
+  }
+  const unknown = langs.filter((l) => !reg[l]);
+  if (unknown.length) say(`  note: no voices known for ${unknown.join(", ")} — dropped`);
+  langs = langs.filter((l) => reg[l]);
+
+  const voices: Record<string, string> = {};
+  for (const lang of langs) {
+    const entry = reg[lang];
+    const current = stored?.voices?.[lang] ?? entry.defaultVoice;
+    let voice = current;
+    if (voiceFlags[lang]) {
+      voice = pickVoice(reg, lang, voiceFlags[lang]) ?? current;
+      say(`  ${lang}: voice ${voice} (--tts-voice-${lang})`);
+    } else if (yes || !deps.interactive) {
+      voice = pickVoice(reg, lang, stored?.voices?.[lang] ?? undefined) ?? entry.defaultVoice;
+    } else {
+      const list = entry.voices.map((v) => v.name).join(", ");
+      const ans = await deps.ask(`  Voice for ${entry.label} [${current}] (${list}; Enter keeps) `);
+      voice = pickVoice(reg, lang, ans.trim() || current) ?? entry.defaultVoice;
+    }
+    voices[lang] = voice;
+    if (!yes && deps.interactive && deps.speak) {
+      const hear = await deps.confirm(`  Hear a sample of ${entry.label} with "${voice}"? [y/N] `);
+      if (hear) { try { await deps.speak(SAMPLE_TEXT[lang] ?? SAMPLE_TEXT.en, voice); } catch (err) { say(`  sample failed: ${err instanceof Error ? err.message : String(err)}`); } }
+    }
+  }
+
+  const sel: LanguageSelection = { languages: langs, voices };
+  if (dry) {
+    say(`  would store: languages=${langs.join(",")} voices=${Object.entries(voices).map(([k, v]) => `${k}=${v}`).join(",")}`);
+    for (const p of piperVoicesToDownload(sel)) say(`  would download piper voice ${p}`);
+    return;
+  }
+
+  const pipers = piperVoicesToDownload(sel);
+  if (pipers.length && deps.fetch) {
+    const lines = await downloadPiperVoices(pipers, s.home, { fetch: deps.fetch });
+    for (const l of lines) say(l);
+  } else if (pipers.length) {
+    say(`  piper voices not downloaded (${pipers.join(", ")}): no fetch available`);
+  }
+
+  const cfg = loadTtsConfig(s.home) ?? { backend, firstAudioMs: null, installedAt: new Date().toISOString() };
+  saveTtsConfig(s.home, withLanguages(cfg, sel));
+  say(`  stored: languages=${langs.join(",")} voices=${Object.entries(voices).map(([k, v]) => `${k}=${v}`).join(",")}`);
+  say(`  stt will transcribe: ${langs.join(", ")}`);
 }
+
+/** One short sentence per language for the setup sample. */
+const SAMPLE_TEXT: Record<string, string> = {
+  en: "Hello! This is how I sound.",
+  de: "Hallo! So klinge ich.",
+  fr: "Bonjour ! Voici comment je sonne.",
+  pl: "Cześć! Tak brzmię.",
+};
 
 async function realTtsDeps(): Promise<TtsStepDeps> {
   const { realExec, realMeasure } = await import("../adapters/kokoro/backend-real.js");
   const interactive = Boolean(process.stdin.isTTY);
+  const rl = async () => (await import("node:readline/promises")).createInterface({ input: process.stdin, output: process.stdout });
   return {
     exec: realExec,
     measure: (b) => realMeasure(b),
     interactive,
+    locale: process.env.LC_ALL ?? process.env.LANG,
     confirm: async (q) => {
-      const { createInterface } = await import("node:readline/promises");
-      const rl = createInterface({ input: process.stdin, output: process.stdout });
-      try { return /^y/i.test((await rl.question(q)).trim()); } finally { rl.close(); }
+      const r = await rl();
+      try { return /^y/i.test((await r.question(q)).trim()); } finally { r.close(); }
+    },
+    ask: async (q) => {
+      const r = await rl();
+      try { return (await r.question(q)).trim(); } finally { r.close(); }
+    },
+    speak: async (text, voice) => {
+      const { speakLocally } = await import("../adapters/kokoro/tts.js");
+      await speakLocally(text, voice);
+    },
+    fetch: async (url) => {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
+      return await r.arrayBuffer();
     },
   };
 }
