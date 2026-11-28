@@ -94,12 +94,15 @@ export async function textToVoiceNote(text: string, voice?: string, speed?: numb
     log("Warning: ffmpeg not found at known Homebrew paths; falling back to bare 'ffmpeg'.");
   }
 
-  const resolvedVoice = resolveVoice(voice ?? DEFAULT_VOICE);
-
-  log(`Generating audio: voice=${resolvedVoice}, text="${text.slice(0, 60)}${text.length > 60 ? "..." : ""}"`);
+  // Pass the caller's raw voice on: only the CPU kokoro-js path validates against
+  // KNOWN_VOICES (it can only speak English). Resolving here would reset every
+  // sidecar-only name ("de_DE-kerstin-low", "thorsten-medium") to DEFAULT_VOICE
+  // before selectSidecarVoice ever saw it — live bug 2026-11-28: a German reply
+  // with voice "de_DE-thorsten-high" spoke thorsten-medium.
+  log(`Generating audio: voice=${voice ?? DEFAULT_VOICE}, text="${text.slice(0, 60)}${text.length > 60 ? "..." : ""}"`);
 
   // synthesizeChunked routes through the mlx sidecar when it is up; CPU fallback inside.
-  const { audio: combined, sampleRate } = await synthesizeChunked(text, resolvedVoice, speed);
+  const { audio: combined, sampleRate } = await synthesizeChunked(text, voice, speed);
 
   log(`Generated ${combined.length} samples at ${sampleRate} Hz`);
 
@@ -138,11 +141,15 @@ export async function textToVoiceNote(text: string, voice?: string, speed?: numb
 export async function speakLocally(text: string, voice?: string, speed?: number): Promise<void> {
   if (!text?.trim()) throw new Error("TTS: text must not be empty");
 
-  const resolvedVoice = resolveVoice(voice ?? DEFAULT_VOICE);
-  log(`Speaking locally: voice=${resolvedVoice}, text="${text.slice(0, 60)}${text.length > 60 ? "..." : ""}"`);
+  // Pass the caller's raw voice on: only the CPU kokoro-js path validates against
+  // KNOWN_VOICES (it can only speak English). Resolving here would reset every
+  // sidecar-only name ("de_DE-kerstin-low", "thorsten-medium") to DEFAULT_VOICE
+  // before selectSidecarVoice ever saw it — live bug 2026-11-28: a German reply
+  // with voice "de_DE-thorsten-high" spoke thorsten-medium.
+  log(`Speaking locally: voice=${voice ?? DEFAULT_VOICE}, text="${text.slice(0, 60)}${text.length > 60 ? "..." : ""}"`);
 
   const { enqueueSpeech } = await import("./playback.js");
-  enqueueSpeech({ session: "local", text, voice: resolvedVoice, speed });
+  enqueueSpeech({ session: "local", text, voice, speed });
 }
 
 export function listVoices(): string[] {
@@ -294,7 +301,7 @@ export function joinTrimmed(chunks: Float32Array[], sampleRate: number, gapSecon
 /** Generate each sentence separately and join into one PCM buffer. */
 export async function synthesizeChunked(
   text: string,
-  voice: string,
+  voice?: string,
   speed?: number,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   tts?: any,
@@ -322,7 +329,7 @@ export async function synthesizeChunked(
  */
 export async function* synthesizeSentences(
   text: string,
-  voice: string,
+  voice?: string,
   speed?: number,
   signal?: AbortSignal,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
