@@ -55,7 +55,7 @@ Voice replies speak German, French, Polish and English. `src/adapters/kokoro/lan
 | de | Piper | `thorsten-medium` | `AIBROKER_TTS_VOICE_DE` |
 | pl | Piper | `darkman-medium` | `AIBROKER_TTS_VOICE_PL` |
 
-Piper voices (de/pl) auto-download to `~/.cache/aibroker-tts/piper/` on first use; they are never committed. A caller-supplied voice is honored as-is on the sidecar path. The CPU kokoro-js fallback speaks everything with an English voice — it cannot synthesize de/fr/pl correctly, so multilingual replies require a sidecar backend (`mlx`, `torch` or `onnx`).
+Piper voices (de/pl) auto-download to `~/.cache/aibroker-tts/piper/` on first use; they are never committed. A caller-supplied voice is honored for English only; other languages use their configured voice. The CPU kokoro-js fallback speaks everything with an English voice — it cannot synthesize de/fr/pl correctly, so multilingual replies require a sidecar backend (`mlx`, `torch` or `onnx`).
 
 ## Measured
 

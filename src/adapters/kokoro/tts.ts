@@ -328,7 +328,7 @@ export async function* synthesizeSentences(
   tts?: any,
 ): AsyncGenerator<{ audio: Float32Array; sampleRate: number; backend?: "mlx" }> {
   const lang = detectLanguage(text);
-  // Caller-supplied voice is honored as-is on the sidecar path; only the CPU
+  // Caller-supplied voice applies to English on the sidecar path; only the CPU
   // kokoro-js path validates against KNOWN_VOICES (it can only speak English).
   const callerVoice = voice?.trim() ? voice : undefined;
   const sentences = splitFirstChunk(splitIntoSentences(text));
@@ -352,7 +352,7 @@ export async function* synthesizeSentences(
   if (port !== null && resolveBackend() !== "cpu") {
     try {
       let served = 0;
-      const sidecarVoice = callerVoice ?? LANG_VOICES[lang];
+      const sidecarVoice = lang === "en" ? (callerVoice ?? LANG_VOICES.en) : LANG_VOICES[lang];
       if (lang !== "en") log(`TTS: language=${lang} voice=${sidecarVoice}`);
       for await (const chunk of streamSidecar(port, { text: sentences.join(" "), voice: sidecarVoice, speed: rate, lang }, signal)) {
         sampleRate = chunk.sampleRate;
