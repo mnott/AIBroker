@@ -274,9 +274,20 @@ def main() -> None:
             lang = lang_code(voice)
             engine = "kokoro"
             if req_lang == "fr":
-                lang = "f"
-                if not voice.lower().startswith("f"):
-                    voice = "ff_siwis"
+                # Full Piper names ("fr_FR-tom-medium") route to Piper; Kokoro
+                # names (ff_siwis, f*) stay on Kokoro.
+                if re.fullmatch(r"fr_[A-Z]{2}-[a-z0-9_]+-[a-z_]+", voice.lower()):
+                    try:
+                        piper_voice(voice)
+                        engine = "piper"
+                    except Exception as e:
+                        warn_once("fr", f"piper unavailable for fr ({e}); falling back to Kokoro ff_siwis")
+                        voice = "ff_siwis"
+                        lang = "f"
+                else:
+                    lang = "f"
+                    if not voice.lower().startswith("f"):
+                        voice = "ff_siwis"
             elif req_lang in ("de", "pl"):
                 try:
                     piper_voice(voice)
