@@ -111,10 +111,19 @@ export function noSpeechReply(lang?: string): string {
 
 export const DEFAULT_STT_LANGS = "de,en,fr,pl";
 
-/** Allowed transcription languages (AIBROKER_STT_LANGS, comma list of ISO codes). */
-export function allowedLangs(env: NodeJS.ProcessEnv = process.env): string[] {
-  const l = (env.AIBROKER_STT_LANGS ?? DEFAULT_STT_LANGS).split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
-  return l.length ? l : DEFAULT_STT_LANGS.split(",");
+/**
+ * Allowed transcription languages. Precedence: AIBROKER_STT_LANGS (env, comma
+ * list of ISO codes) wins for compatibility; then tts.json `languages` written
+ * by setup; then DEFAULT_STT_LANGS.
+ */
+export function allowedLangs(env: NodeJS.ProcessEnv = process.env, home?: string): string[] {
+  const fromEnv = (env.AIBROKER_STT_LANGS ?? "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+  if (fromEnv.length) return fromEnv;
+  if (home) {
+    const langs = loadTtsConfig(home)?.languages;
+    if (langs?.length) return [...langs];
+  }
+  return DEFAULT_STT_LANGS.split(",");
 }
 
 /**
