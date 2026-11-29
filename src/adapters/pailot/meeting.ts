@@ -172,16 +172,16 @@ export function pcmWav(samples: Int16Array, rate = 16_000): Buffer {
   header.write("RIFF", 0, "ascii");
   header.writeUInt32LE(36 + data.length, 4);
   header.write("WAVE", 8, "ascii");
-  header.write("fmt ", 16, "ascii");
-  header.writeUInt32LE(16, 20);
-  header.writeUInt16LE(1, 24); // PCM
-  header.writeUInt16LE(1, 26); // mono
-  header.writeUInt32LE(rate, 28);
-  header.writeUInt32LE(rate * 2, 32);
-  header.writeUInt16LE(2, 36);
-  header.writeUInt16LE(16, 38);
-  header.write("data", 40, "ascii");
-  header.writeUInt32LE(data.length, 44);
+  header.write("fmt ", 12, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(1, 22); // mono
+  header.writeUInt32LE(rate, 24);
+  header.writeUInt32LE(rate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36, "ascii");
+  header.writeUInt32LE(data.length, 40);
   return Buffer.concat([header, data]);
 }
 
@@ -196,6 +196,8 @@ interface MeetingState {
   chunks: Map<number, Buffer>;
   /** seq → wall-clock start of the chunk. */
   starts: Map<number, number>;
+  /** seq → chunk duration in ms (message durationMs, else WAV header). */
+  durations: Map<number, number>;
   /** Gap intervals [from,to] recorded between chunks. */
   gaps: Array<[number, number]>;
   diskWarned: boolean;
@@ -287,6 +289,7 @@ export class MeetingHandler {
           startedAt: typeof msg.startedAt === "number" ? msg.startedAt : this.deps.now(),
           chunks: new Map(),
           starts: new Map(),
+          durations: new Map(),
           gaps: [],
           diskWarned: false,
         });
@@ -312,10 +315,14 @@ export class MeetingHandler {
         const ts = typeof msg.startedAt === "number" ? msg.startedAt : this.deps.now();
         let state = this.active.get(meetingId);
         if (!state) {
-          state = { sessionId, startedAt: ts, chunks: new Map(), starts: new Map(), gaps: [], diskWarned: false };
+          state = { sessionId, startedAt: ts, chunks: new Map(), starts: new Map(), durations: new Map(), gaps: [], diskWarned: false };
           this.active.set(meetingId, state);
         }
         state.starts.set(msg.seq, ts);
+        state.durations.set(
+          msg.seq,
+          typeof msg.durationMs === "number" ? msg.durationMs : Math.round(wavDurationSeconds(wav) * 1000),
+        );
         await this.storeChunk(state, meetingId, msg.seq, wav);
 
         let text = "";
@@ -415,7 +422,8 @@ export class MeetingHandler {
         } catch { /* silence best-effort; offsets stay close */ }
       }
       files.push(join(dir, `${seq}.wav`));
-      cursor = Math.max(cursor, start);
+      // Timeline advances by the chunk's audio length, not just to its start.
+      cursor = Math.max(cursor, start + (state.durations.get(seq) ?? 0));
     }
     return files;
   }

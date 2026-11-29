@@ -6,11 +6,11 @@ import "./home-guard.js";
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, appendFileSync, existsSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, appendFileSync, existsSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setAppDir } from "../src/core/persistence.js";
-import { MeetingHandler, formatTime, isMeetingMessage, type MeetingDeps } from "../src/adapters/pailot/meeting.js";
+import { MeetingHandler, pcmWav, wavDurationSeconds, formatTime, isMeetingMessage, type MeetingDeps } from "../src/adapters/pailot/meeting.js";
 
 const T0 = new Date(2026, 10, 28, 9, 0, 0).getTime(); // 09:00:00 local
 
@@ -37,7 +37,7 @@ function makeDeps(
     routeToSession: async (sessionId, text) => { captured.routed.push(`${sessionId}|${text}`); },
     replyToApp: async (sessionId, text, meetingId) => { captured.replies.push({ sessionId, text, meetingId }); },
     now: () => T0,
-    writeFile: async (path, data) => { appendFileSync(path, data); },
+    writeFile: async (path, data) => { mkdirSync(join(path, ".."), { recursive: true }); appendFileSync(path, data); },
     assembleAudio: async (files, outPath) => {
       captured.assembled.push({ files, outPath });
       if (opts.assembleFail) throw new Error("ffmpeg exploded");
@@ -116,9 +116,9 @@ test("gap between chunks is filled with silence in the concat list", async () =>
   const deps = makeDeps("hello");
   const h = new MeetingHandler(deps);
   await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
-  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0, audioBase64: AUDIO, sessionId: "s1" });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0, durationMs: 1_000, audioBase64: AUDIO, sessionId: "s1" });
   await h.handle({ type: "meeting_gap", meetingId: "m1", sessionId: "s1", startedAt: T0 + 1_000, endedAt: T0 + 5_000, reason: "silence" });
-  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: T0 + 5_000, audioBase64: AUDIO, sessionId: "s1" });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: T0 + 5_000, durationMs: 1_000, audioBase64: AUDIO, sessionId: "s1" });
   await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 2 });
 
   const names = deps.captured.assembled[0].files.map((f) => f.split("/").pop());
@@ -220,4 +220,20 @@ test("isMeetingMessage gates the four wire types only", () => {
 test("formatTime renders local HH:MM:SS", () => {
   assert.equal(formatTime(T0), "09:00:00");
   assert.equal(formatTime(T0 + 61_000), "09:01:01");
+});
+
+test("contiguous chunks get no silence; offsets track the recording", async () => {
+  const deps = makeDeps("hi");
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0, durationMs: 12_000, audioBase64: AUDIO, sessionId: "s1" });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: T0 + 12_000, durationMs: 12_000, audioBase64: AUDIO, sessionId: "s1" });
+  await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 2 });
+
+  assert.deepEqual(deps.captured.assembled[0].files.map((f) => f.split("/").pop()), ["1.wav", "2.wav"]);
+  assert.match(readFileSync(h.transcriptPath("m1"), "utf8"), /\[09:00:00 \+00:00\] hi\n\[09:00:12 \+00:12\] hi\n$/);
+});
+
+test("pcmWav header round-trips through wavDurationSeconds", () => {
+  assert.equal(wavDurationSeconds(pcmWav(new Int16Array(32_000))), 2);
 });
