@@ -25,7 +25,12 @@ import {
   setPersistentSessionName,
   getAllPersistentSessionNames,
   pruneSessionNames,
+  getPersistentNameForDir,
+  seedDirNamesFromLegacy,
+  setHolderLivenessProbe,
 } from "../src/core/persistence.js";
+import { claimItermSessionName } from "../src/daemon/session-naming.js";
+import { sessionLabel, type PaiProject } from "../src/daemon/pai-projects.js";
 import { sessionRegistry, setVoiceConfig } from "../src/core/state.js";
 
 function tmp(): string {
@@ -231,4 +236,100 @@ test("pruning nothing does not rewrite the file", () => {
 
   assert.equal(pruneSessionNames(["LIVE"]), 0);
   assert.equal(readFileSync(p, "utf-8"), before);
+});
+
+// ── durable per-directory names ─────────────────────────────────────────────
+//
+// The id-keyed name store is pruned when sessions die, so a directory's human
+// name died with its last session: on 2026-11-29 the folder "09 - Job Search"
+// launched as that basename after every "Jobs Matthias" session had ended.
+// `session-dir-names.json` keys by cwd and is never pruned.
+
+const JOBS_DIR = "/Users/x/Jobs/09 - Job Search";
+
+test("a rename's name survives pruning of the session that carried it", async () => {
+  tmp();
+  await claimItermSessionName("sess-1", "Jobs Matthias", JOBS_DIR, true);
+
+  // The last session in the directory ends; three enumeration ticks prune it.
+  assert.equal(pruneSessionNames(["other-live"]), 0);
+  assert.equal(pruneSessionNames(["other-live"]), 0);
+  assert.equal(pruneSessionNames(["other-live"]), 1, "the session id is gone from the live store");
+
+  // The directory still answers to the human name — that is what a launch reads.
+  assert.equal(getPersistentNameForDir(JOBS_DIR), "Jobs Matthias");
+});
+
+test("a rename updates the directory's durable name", async () => {
+  tmp();
+  await claimItermSessionName("sess-1", "Jobs Matthias", JOBS_DIR, true);
+  await claimItermSessionName("sess-2", "Jobs Grazyna", JOBS_DIR, true);
+  assert.equal(getPersistentNameForDir(JOBS_DIR), "Jobs Grazyna", "the last rename wins");
+});
+
+test("a refused rename does not touch the directory's durable name", async () => {
+  tmp();
+  await claimItermSessionName("sess-1", "Jobs Matthias", JOBS_DIR, true);
+  // A LIVE holder of the target name blocks the claim (the one-live-holder rule);
+  // a refused claim must not write the directory store at all.
+  setHolderLivenessProbe((id) => (id === "sess-1" ? "live" : "gone"));
+  const claim = await claimItermSessionName("sess-2", "Jobs Matthias", "/Users/x/Other", true);
+  assert.equal(claim.ok, false);
+  setHolderLivenessProbe(null);
+  assert.equal(getPersistentNameForDir(JOBS_DIR), "Jobs Matthias");
+  assert.equal(getPersistentNameForDir("/Users/x/Other"), undefined, "a refused claim writes nothing anywhere");
+});
+
+test("a fallback launch label does not overwrite a human-given name", async () => {
+  tmp();
+  await claimItermSessionName("sess-1", "Jobs Matthias", JOBS_DIR, true);
+  // A launch that fell back to the folder basename goes through the same claim
+  // (nameSpawnedSession) without the rename flag — it must not touch the dir store.
+  await claimItermSessionName("sess-9", "09 - Job Search", JOBS_DIR);
+  assert.equal(getPersistentNameForDir(JOBS_DIR), "Jobs Matthias");
+});
+
+test("sessionLabel (the one launch-naming function) reads the durable name after pruning", async () => {
+  tmp();
+  await claimItermSessionName("sess-1", "Jobs Matthias", JOBS_DIR, true);
+  pruneSessionNames(["other-live"]); pruneSessionNames(["other-live"]); pruneSessionNames(["other-live"]);
+  const project = { slug: "09-job-search", name: "09 - Job Search", displayName: "09 - Job Search", names: ["09 - Job Search"], rootPath: JOBS_DIR } as unknown as PaiProject;
+  assert.equal(sessionLabel(project), "Jobs Matthias");
+});
+
+test("the per-directory store is seeded once from the legacy id-keyed stores", () => {
+  // A fresh app dir holding only the legacy files must map the folder to its
+  // human name without any manual step — the exact live bug.
+  const dir = mkdtempSync(join(tmpdir(), "aib-seed-"));
+  try {
+    writeFileSync(join(dir, "session-names.json"), JSON.stringify({ "dead-id-1": "Jobs Matthias" }));
+    writeFileSync(join(dir, "session-names-projects.json"), JSON.stringify({ "dead-id-1": JOBS_DIR }));
+    setAppDir(dir); seedDirNamesFromLegacy();
+    assert.equal(getPersistentNameForDir(JOBS_DIR), "Jobs Matthias");
+
+    // Seeding is one-shot: a later rename must not be reverted by a re-seed.
+    writeFileSync(join(dir, "session-names.json"), JSON.stringify({ "dead-id-1": "Stale Name" }));
+    setAppDir(dir); seedDirNamesFromLegacy();
+    assert.equal(getPersistentNameForDir(JOBS_DIR), "Jobs Matthias");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the seed also recovers names from backup files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aib-seed-bak-"));
+  try {
+    writeFileSync(join(dir, "session-names.json"), JSON.stringify({}));
+    writeFileSync(join(dir, "session-names-projects.json"), JSON.stringify({ "dead-old": JOBS_DIR }));
+    // An August backup holds the name for a session id whose cwd pairing is gone.
+    writeFileSync(join(dir, "session-names.json.bak-2026-08-04"), JSON.stringify({ "dead-old": "Jobs Matthias" }));
+    setAppDir(dir); seedDirNamesFromLegacy();
+    assert.equal(getPersistentNameForDir(JOBS_DIR), "Jobs Matthias");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a corrupt per-directory store is never overwritten with an empty one", () => {
+  const dir = tmp();
+  writeFileSync(join(dir, "session-dir-names.json"), "{ CORRUPT");
+  assert.equal(getPersistentNameForDir(JOBS_DIR), undefined);
+  setPersistentSessionName("LIVE", "AIBroker"); // unrelated store still works
+  assert.equal(readFileSync(join(dir, "session-dir-names.json"), "utf-8"), "{ CORRUPT");
 });

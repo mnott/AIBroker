@@ -13,6 +13,7 @@
 
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { readdirSync, statSync } from "node:fs";
 
 import { log } from "./log.js";
 import { GuardedStore, loadJson, saveJson } from "./json-store.js";
@@ -36,8 +37,8 @@ let _appDir = join(homedir(), ".aibroker");
  */
 export function setAppDir(dir: string): void {
   _appDir = dir;
-  // The name store binds its path at construction, so a later dir change must
-  // invalidate it or it would keep reading (and writing) the previous location.
+  // The name stores bind their path at construction, so a later dir change must
+  // invalidate them or they would keep reading (and writing) the previous location.
   resetSessionNamesCache();
   // Blocks are about the files under the previous directory; the new ones have
   // not been read yet and start unblocked.
@@ -206,9 +207,110 @@ function saveSessionNames(): void {
   sessionNames().save();
 }
 
-/** Drop the cached name store (used when the app dir changes, and by tests). */
+/** Drop the cached name stores (used when the app dir changes, and by tests). */
 export function resetSessionNamesCache(): void {
   _sessionNames = null;
+  _dirNames = null;
+}
+
+// ── Durable per-directory names ─────────────────────────────────────────────
+// Directory path → the last name a HUMAN gave a session in it (via rename).
+//
+// `session-names.json` keys by session id and is pruned when sessions die, so
+// a directory's human name died with its last session: on 2026-11-29 the folder
+// "09 - Job Search" launched as that folder basename after every "Jobs
+// Matthias" session had ended, because the id-keyed store no longer remembered
+// it. This file is keyed by cwd instead of by id and is never pruned — a name
+// a person chose outlives the terminal that carried it.
+
+const DIR_NAMES_FILE = "session-dir-names.json";
+
+type DirNamesStore = Record<string, string>;
+
+/** Guarded for the same reason as `session-names.json`: never substitute-empty. */
+let _dirNames: GuardedStore<DirNamesStore> | null = null;
+
+function dirNames(): GuardedStore<DirNamesStore> {
+  if (_dirNames === null) {
+    _dirNames = new GuardedStore<DirNamesStore>(
+      join(_appDir, DIR_NAMES_FILE),
+      () => ({}),
+      "session-dir-names",
+    );
+  }
+  return _dirNames;
+}
+
+/** The last human-given name for this directory, or undefined. */
+export function getPersistentNameForDir(dir: string): string | undefined {
+  return dirNames().load()[dir];
+}
+
+/**
+ * Record a HUMAN rename for the directory it happened in. Only renames call
+ * this — a launch that fell back to a folder basename must never overwrite a
+ * name a person chose, which is why this takes no part on the launch path.
+ */
+export function setPersistentNameForDir(dir: string | null | undefined, name: string): void {
+  if (!dir || !name) return;
+  const store = dirNames().load();
+  if (store[dir] === name) return;
+  store[dir] = name;
+  dirNames().save();
+}
+
+/**
+ * Seed the per-directory store once from the id-keyed stores and backups.
+ *
+ * Idempotent by file, not by process: a daemon restart must not resurrect an
+ * old legacy pairing over a rename made after the seed. Once the store has any
+ * entry at all it is considered seeded and this does nothing — so it runs from
+ * the daemon startup, NOT from `setAppDir` (tests switch dirs freely).
+ */
+export function seedDirNamesFromLegacy(): void {
+  const dirStore = dirNames();
+  if (Object.keys(dirStore.load()).length > 0) return; // already seeded — never re-seed
+  const merged: DirNamesStore = {};
+  const add = (dir: string | undefined, name: string | undefined) => {
+    if (dir && name && !(dir in merged)) merged[dir] = name;
+  };
+
+  // Current id-keyed stores: the live pairing of name and rename cwd.
+  const names = loadSessionNames();
+  const projects = getSessionProjects();
+  for (const [id, name] of Object.entries(names)) add(projects[id], name);
+
+  // Backups hold names of sessions that are already gone — the only surviving
+  // evidence of what humans called a directory. Newest first so an older backup
+  // cannot overwrite a newer one; `add` fills only gaps left above.
+  const backups: Array<{ path: string; mtime: number }> = [];
+  try {
+    for (const entry of readdirSync(_appDir)) {
+      if (entry === SESSION_NAMES_FILE) continue;
+      if (!entry.startsWith(`${SESSION_NAMES_FILE}.bak`)) continue;
+      try {
+        backups.push({ path: join(_appDir, entry), mtime: statSync(join(_appDir, entry)).mtimeMs });
+      } catch { /* a vanished file is not evidence */ }
+    }
+  } catch { /* unreadable dir: the live stores above are enough */ }
+  backups.sort((a, b) => b.mtime - a.mtime);
+
+  for (const { path } of backups) {
+    const r = loadJson<SessionNamesStore>(path);
+    if (r.status !== "ok") continue;
+    // A backup's cwd pairing is only known while the id still exists in the
+    // live projects map; a dead id with no recorded cwd cannot be attributed.
+    for (const [id, name] of Object.entries(r.data)) add(projects[id], name);
+  }
+
+  if (Object.keys(merged).length > 0) {
+    // Merge into the loaded cache and save through the guarded store — never a
+    // raw write, so a corrupt file on disk is not silently replaced.
+    const fresh = dirStore.load();
+    Object.assign(fresh, merged);
+    dirStore.save();
+    log(`session-dir-names: seeded ${Object.keys(merged).length} directory name(s) from legacy stores`);
+  }
 }
 
 /**

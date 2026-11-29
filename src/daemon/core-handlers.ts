@@ -2390,7 +2390,7 @@ export function registerCoreHandlers(
     let nameClaim: { ok: boolean; heldBy?: string } = { ok: true };
     if (itermSessionId) {
       const renamedCwd = live.find((x) => x.id === itermSessionId)?.cwd;
-      nameClaim = await claimItermSessionName(itermSessionId, name, renamedCwd);
+      nameClaim = await claimItermSessionName(itermSessionId, name, renamedCwd, true);
       if (!nameClaim.ok) {
         log(`rename: refused — name "${name}" held by live session ${nameClaim.heldBy?.slice(0, 8)}`);
         return {

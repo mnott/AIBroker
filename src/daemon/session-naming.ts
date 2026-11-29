@@ -6,17 +6,27 @@
  * work order carries the same visuals as one named through the Name skill.
  * Types nothing into the session.
  */
-import { setPersistentSessionName, setSessionProject } from "../core/persistence.js";
+import { setPersistentSessionName, setSessionProject, setPersistentNameForDir } from "../core/persistence.js";
 import { setItermSessionVar, setItermTabName, setItermBadge } from "../adapters/iterm/sessions.js";
 import { log } from "../core/log.js";
 
 export interface NameClaim { ok: boolean; heldBy?: string }
 
-/** Claim `name` for the session and persist it. Surfaces are untouched on refusal. */
-export async function claimItermSessionName(itermSessionId: string, name: string, cwd?: string | null): Promise<NameClaim> {
+/**
+ * Claim `name` for the session and persist it. Surfaces are untouched on refusal.
+ *
+ * A successful claim is a HUMAN rename (the Name skill / aibroker_rename) or an
+ * explicit operator-chosen launch name, so it also records the name against the
+ * directory: the durable per-directory name must survive when this session dies
+ * (2026-11-29: "Jobs Matthias" vanished with its last session and the folder
+ * launched as its basename). The id-keyed store is pruned; this one is not.
+ */
+export async function claimItermSessionName(itermSessionId: string, name: string, cwd?: string | null, humanRename = false): Promise<NameClaim> {
   const claim = await setPersistentSessionName(itermSessionId, name);
   if (!claim.ok) return claim;
   setSessionProject(itermSessionId, cwd);
+  // Only a rename records the directory name; a launch label may be a folder-basename fallback.
+  if (humanRename) setPersistentNameForDir(cwd, name);
   return claim;
 }
 
