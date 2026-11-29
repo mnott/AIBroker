@@ -135,11 +135,11 @@ export function isNoiseAnnotation(text: string): boolean {
   const t = text.trim();
   if (!t) return false;
   // Whole turn is one bracketed/starred parenthetical annotation.
-  if (/^[*[(][^\s[\]()*]+[*)]$/.test(t)) return true;
+  if (/^[*[(][^\s[\]()*]+[*)\]]$/.test(t)) return true;
   // Music glyphs only (♪, ♫).
   if (/^[♪♫\s]+$/.test(t)) return true;
   // Strip every annotation token; what remains must have no letters/digits.
-  const stripped = t.replace(/[*[(][^\s[\]()*]+[*)]/g, "").replace(/[♪♫]/g, "");
+  const stripped = t.replace(/[*[(][^\s[\]()*]+[*)\]]/g, "").replace(/[♪♫]/g, "");
   if (stripped.trim() && !/[\p{L}\p{N}]/u.test(stripped)) return true;
   return false;
 }
@@ -152,7 +152,7 @@ export function isNoiseAnnotation(text: string): boolean {
  */
 export function isShortHallucination(text: string, opts: { durationMs?: number; rms?: number | null }): boolean {
   const t = text.trim();
-  if (!/^(amen|thank you\.?|thanks for watching\.?|you\.?|bye\.?|goodbye\.?)$/i.test(t)) return false;
+  if (!/^(amen\.?|thank you\.?|thanks for watching\.?|you\.?|bye\.?|goodbye\.?)$/i.test(t)) return false;
   const short = opts.durationMs !== undefined && opts.durationMs < 2000;
   const quiet = opts.rms !== null && opts.rms !== undefined && opts.rms < 0.012;
   // No audio evidence available: trust the text (matches voice path behaviour).
