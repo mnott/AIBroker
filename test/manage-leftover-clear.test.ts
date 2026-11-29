@@ -29,7 +29,6 @@ function term(text: string, o: { strong?: boolean; enter?: boolean; bs?: boolean
     ctrlU: () => { st.keys.push("ctrl-u"); },
     strongClear: () => { st.keys.push("strong"); if (o.strong) st.text = ""; },
     backspaces: () => { st.keys.push("bs"); if (o.bs) st.text = ""; },
-    enter: () => { st.keys.push("enter"); if (o.enter) st.text = ""; },
     save: (t, how) => { st.saved.push(`${how}:${t}`); },
   };
   return { st, deps };
@@ -42,32 +41,20 @@ test("strong clear (End+Ctrl-U / Esc Esc) clears what Ctrl-U cannot", async () =
   assert.deepEqual(t.st.saved, []);
 });
 
-test("human draft that survives everything is saved then submitted", async () => {
-  // Real typing reacts to edit keys — but a flaky CLI can drop the FIRST send.
-  // That is exactly what the leftover resolution exists for, so the draft
-  // survives every Ctrl-U and lands in the resolve step (Enter clears it).
-  const t = term("yes create the Rolodex developer app", { enter: true });
+test("real text that changes under a key but survives is saved, backspaced, never submitted", async () => {
+  const t = term("yes create the Rolodex developer app", { bs: true });
+  t.deps.strongClear = () => { t.st.keys.push("strong"); t.st.text = "app"; }; // reacts, not empty
   const r = await clearInputResolving(t.deps);
-  assert.equal(r.empty && r.how, "submitted");
-  assert.deepEqual(t.st.saved, ["submitted:yes create the Rolodex developer app"]);
-  assert.ok(!t.st.keys.includes("bs"));
-});
-
-test("machine text is saved then deleted, never submitted", async () => {
-  // Survives every Ctrl-U (flaky first send), lands in the resolve step:
-  // machine text is saved and deleted with backspaces, never submitted.
-  const t = term("/goal do things", { bs: true, enter: true });
-  const r = await clearInputResolving(t.deps);
-  assert.equal(r.empty && r.how, "deleted");
-  assert.deepEqual(t.st.saved, ["deleted:/goal do things"]);
+  assert.deepEqual(r, { empty: true, how: "deleted", leftover: "app" });
+  assert.deepEqual(t.st.saved, ["deleted:app"]);
   assert.ok(!t.st.keys.includes("enter"));
-  assert.ok(looksMachineTyped("[Session:A] hi"));
-  assert.ok(!looksMachineTyped("yes create it"));
 });
 
 test("nothing works: reported not-empty", async () => {
-  const r = await clearInputResolving(term("stuck", {}).deps);
-  assert.deepEqual(r, { empty: false, remaining: "stuck" });
+  const t = term("stuck", {});
+  t.deps.strongClear = () => { t.st.keys.push("strong"); t.st.text = "stuck "; };
+  const r = await clearInputResolving(t.deps);
+  assert.deepEqual(r, { empty: false, remaining: "stuck " });
 });
 
 /**
