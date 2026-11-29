@@ -6,7 +6,7 @@ import "./home-guard.js";
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, appendFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, appendFileSync, existsSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setAppDir } from "../src/core/persistence.js";
@@ -17,12 +17,17 @@ const T0 = new Date(2026, 10, 28, 9, 0, 0).getTime(); // 09:00:00 local
 interface Captured {
   routed: string[];
   replies: Array<{ sessionId: string; text: string; meetingId: string }>;
+  /** Paths passed to assembleAudio, one entry per call. */
+  assembled: Array<{ files: string[]; outPath: string }>;
 }
 
-function makeDeps(transcribeText: string | ((wav: Buffer) => string)): MeetingDeps & { captured: Captured } {
+function makeDeps(
+  transcribeText: string | ((wav: Buffer) => string),
+  opts: { freeSpace?: number | null; assembleFail?: boolean } = {},
+): MeetingDeps & { captured: Captured } {
   const dir = mkdtempSync(join(tmpdir(), "meeting-test-"));
   setAppDir(dir);
-  const captured: Captured = { routed: [], replies: [] };
+  const captured: Captured = { routed: [], replies: [], assembled: [] };
   return {
     transcribe: async (wav) => (typeof transcribeText === "function" ? transcribeText(wav) : transcribeText),
     appendFile: async (path, data) => {
@@ -32,8 +37,21 @@ function makeDeps(transcribeText: string | ((wav: Buffer) => string)): MeetingDe
     routeToSession: async (sessionId, text) => { captured.routed.push(`${sessionId}|${text}`); },
     replyToApp: async (sessionId, text, meetingId) => { captured.replies.push({ sessionId, text, meetingId }); },
     now: () => T0,
+    writeFile: async (path, data) => { appendFileSync(path, data); },
+    assembleAudio: async (files, outPath) => {
+      captured.assembled.push({ files, outPath });
+      if (opts.assembleFail) throw new Error("ffmpeg exploded");
+      appendFileSync(outPath, "fake-m4a");
+    },
+    removeDir: (d) => { rmSyncSafe(d); },
+    listDir: (d) => { try { return readdirSync(d); } catch { return []; } },
+    freeSpace: () => opts.freeSpace ?? null,
     captured,
   };
+}
+
+function rmSyncSafe(p: string): void {
+  try { rmSync(p, { recursive: true, force: true }); } catch { /* mirror real force:true */ }
 }
 
 const AUDIO = Buffer.from("fake-wav").toString("base64");
@@ -58,7 +76,77 @@ test("chunk → STT stub → routed message + reply + transcript append", async 
   assert.deepEqual(deps.captured.replies, [{ sessionId: "s1", text: "[Meeting 09:00:05] hello world", meetingId: "m1" }]);
 
   const path = h.transcriptPath("m1");
-  assert.match(readFileSync(path, "utf8"), /\[09:00:05\] hello world\n$/);
+  assert.match(readFileSync(path, "utf8"), /\[09:00:05 \+00:05\] hello world\n$/);
+});
+
+test("chunk audio is stored under meetings/<id>/<seq>.wav", async () => {
+  const deps = makeDeps("hello");
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0 + 1_000, audioBase64: AUDIO, sessionId: "s1" });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: T0 + 2_000, audioBase64: AUDIO, sessionId: "s1" });
+
+  assert.ok(existsSync(join(h.audioDir("m1"), "1.wav")));
+  assert.ok(existsSync(join(h.audioDir("m1"), "2.wav")));
+});
+
+test("stop assembles in seq order and names both paths", async () => {
+  const deps = makeDeps("hello");
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  // Out-of-order arrival: seq 2 before seq 1.
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: T0 + 2_000, audioBase64: AUDIO, sessionId: "s1" });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0 + 1_000, audioBase64: AUDIO, sessionId: "s1" });
+  const line = await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 2 });
+
+  assert.equal(deps.captured.assembled.length, 1);
+  const { files, outPath } = deps.captured.assembled[0];
+  assert.deepEqual(files.map((f) => f.split("/").pop()), ["1.wav", "2.wav"]);
+  assert.equal(outPath, h.recordingPath("m1"));
+
+  assert.match(line!, /→ .*meetings\/m1\.md \+ .*meetings\/m1\.m4a/);
+  assert.equal(deps.captured.routed.at(-1), `s1|[PAILot:meeting] ended, transcript: ${h.transcriptPath("m1")}, recording: ${h.recordingPath("m1")}`);
+  assert.equal(deps.captured.replies.at(-1)!.text, `[Meeting ended] transcript: ${h.transcriptPath("m1")}, recording: ${h.recordingPath("m1")}`);
+
+  // Per-chunk files removed after a successful assemble.
+  assert.ok(!existsSync(h.audioDir("m1")));
+});
+
+test("gap between chunks is filled with silence in the concat list", async () => {
+  const deps = makeDeps("hello");
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0, audioBase64: AUDIO, sessionId: "s1" });
+  await h.handle({ type: "meeting_gap", meetingId: "m1", sessionId: "s1", startedAt: T0 + 1_000, endedAt: T0 + 5_000, reason: "silence" });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: T0 + 5_000, audioBase64: AUDIO, sessionId: "s1" });
+  await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 2 });
+
+  const names = deps.captured.assembled[0].files.map((f) => f.split("/").pop());
+  assert.equal(names.length, 3);
+  assert.match(names[1]!, /^gap-\d+\.wav$/); // silence between the two chunks
+});
+
+test("disk guard: low free space skips storing but keeps routing", async () => {
+  const deps = makeDeps("hello", { freeSpace: 10 * 1024 * 1024 });
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  const line = await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0 + 1_000, audioBase64: AUDIO, sessionId: "s1" });
+
+  assert.match(line!, /routed "hello"/); // transcription unaffected
+  assert.ok(!existsSync(h.audioDir("m1")));
+  await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 1 });
+  assert.equal(deps.captured.assembled.length, 0); // nothing to assemble
+});
+
+test("assemble failure keeps chunk files and reports only the transcript", async () => {
+  const deps = makeDeps("hello", { assembleFail: true });
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0 + 1_000, audioBase64: AUDIO, sessionId: "s1" });
+  const line = await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 1 });
+
+  assert.match(line!, /→ .*meetings\/m1\.md$/);
+  assert.ok(existsSync(join(h.audioDir("m1"), "1.wav"))); // kept for a retry
 });
 
 test("gap marker line written to transcript", async () => {
@@ -102,10 +190,10 @@ test("stop routes the ended message with the transcript path", async () => {
   await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0 + 1_000, audioBase64: AUDIO, sessionId: "s1" });
   const line = await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 1 });
 
-  assert.match(line!, /stopped .*→ .*meetings\/m1\.md/);
+  assert.match(line!, /stopped .*→ .*meetings\/m1\.md \+ .*meetings\/m1\.m4a/);
   const ended = deps.captured.routed.at(-1)!;
-  assert.equal(ended, `s1|[PAILot:meeting] ended, transcript: ${h.transcriptPath("m1")}`);
-  assert.equal(deps.captured.replies.at(-1)!.text, `[Meeting ended] transcript: ${h.transcriptPath("m1")}`);
+  assert.equal(ended, `s1|[PAILot:meeting] ended, transcript: ${h.transcriptPath("m1")}, recording: ${h.recordingPath("m1")}`);
+  assert.equal(deps.captured.replies.at(-1)!.text, `[Meeting ended] transcript: ${h.transcriptPath("m1")}, recording: ${h.recordingPath("m1")}`);
 
   // Dedup set is purged: a reused id starts clean.
   const after = await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0 + 3_000, audioBase64: AUDIO, sessionId: "s1" });

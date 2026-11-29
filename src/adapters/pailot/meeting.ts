@@ -12,20 +12,32 @@
  * Hub → session agent: one message per recognized turn, prefixed
  * `[PAILot:meeting] `. Per-turn (not batched until stop): lowest latency, and
  * the agent can react mid-meeting; batching would delay every turn to the end.
- * On stop: `"[PAILot:meeting] ended, transcript: <path>"`.
+ * On stop: `"[PAILot:meeting] ended, transcript: <path>, recording: <path>"`.
  *
  * Transcript: `<appDir>/meetings/<meetingId>.md`, append-only, lines
- * `[HH:MM:SS] text` and `[HH:MM:SS-HH:MM:SS] -- gap (reason) --`. Out-of-order
- * chunks are appended in arrival order with their own timestamps.
+ * `[HH:MM:SS +MM:SS] text` and `[HH:MM:SS-HH:MM:SS] -- gap (reason) --`. The
+ * `+MM:SS` is the offset into the assembled recording. Out-of-order chunks are
+ * appended in arrival order with their own timestamps.
+ *
+ * Recording: each chunk's WAV is kept under `<appDir>/meetings/<meetingId>/`
+ * as `<seq>.wav`; on stop they are concatenated (in seq order, silence filled
+ * for gaps) into one `<appDir>/meetings/<meetingId>.m4a` (AAC mono ~32 kbps)
+ * via ffmpeg, then the per-chunk files are removed. Gaps become silence so the
+ * transcript offsets stay truthful against the recording. Audio is stored even
+ * when STT returns nothing — a silent chunk still advances the timeline. A
+ * disk guard skips storing (logged once per meeting) below a free-space floor;
+ * transcription and routing keep working regardless.
  */
 
 import { randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync, rmSync, statfsSync } from "node:fs";
 import { writeFile, unlink } from "node:fs/promises";
 import { getAppDir } from "../../core/persistence.js";
 import { appendPrivate } from "../../core/private-file.js";
+import { resolveFfmpegBin } from "../../core/bins.js";
 import { transcribeFile, noSpeechReply, isHallucination, cleanTranscript, type SttResult } from "../../core/stt.js";
 
 export interface MeetingMessage {
@@ -63,16 +75,39 @@ export function resetSharedMeetingHandler(): void {
   sharedHandler = null;
 }
 
-export interface MeetingDeps {
-  /** Recognize a WAV buffer → text ("" when empty/no-speech/hallucination). */
-  transcribe: (wav: Buffer) => Promise<string>;
-  /** Append raw text to the transcript file for this meeting. */
-  appendFile: (path: string, data: string) => Promise<void>;
-  /** Route recognized text to the session agent (one message per turn). */
-  routeToSession: (sessionId: string, text: string) => Promise<void> | void;
-  /** Reply to the app. Text only — implementations must not synthesize audio. */
-  replyToApp: (sessionId: string, text: string, meetingId: string) => Promise<void> | void;
-  now: () => number;
+/** Refuse to store audio below this many bytes free on the app-dir volume. */
+const MIN_FREE_BYTES = 200 * 1024 * 1024;
+
+/** Concatenate WAVs into one AAC mono m4a via ffmpeg. Resolves only on success. */
+export async function defaultAssembleAudio(files: string[], outPath: string): Promise<void> {
+  if (!files.length) return;
+  const args = ["-y", "-loglevel", "error"];
+  for (const f of files) args.push("-i", f);
+  const n = files.length;
+  const pad = Array.from({ length: n }, (_, i) => `[${i}:a]`).join("");
+  args.push(
+    "-filter_complex", `${pad}concat=n=${n}:v=0:a=1[a]`,
+    "-map", "[a]",
+    "-c:a", "aac", "-b:a", "32k", "-ac", "1",
+    outPath,
+  );
+  await new Promise<void>((resolve, reject) => {
+    execFile(resolveFfmpegBin(), args, { timeout: 120_000 }, (err) => {
+      if (err) reject(err instanceof Error ? err : new Error(String(err)));
+      else resolve();
+    });
+  });
+}
+
+/** Bytes free on the volume holding `dir`, or null when it cannot be read. */
+export function defaultFreeSpace(dir: string): number | null {
+  try {
+    const s = statfsSync(dir);
+    // Node's StatsFs reports bavail/bsize in bytes on macOS/Linux.
+    return Number(s.bavail) * Number(s.bsize ?? 1);
+  } catch {
+    return null;
+  }
 }
 
 /** Default transcribe: temp-file → whisper.cpp path used by voice, language auto, no restriction. */
@@ -101,15 +136,98 @@ export function formatTime(ms: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+/** mm:ss (or h:mm:ss past an hour) offset into a recording, from epoch ms. */
+export function formatOffset(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+/** WAV duration in seconds from the header (RIFF/WAVE, fmt + data chunks). */
+export function wavDurationSeconds(buf: Buffer): number {
+  if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") return 0;
+  let off = 12;
+  let rate = 0;
+  let bytesPerSec = 0;
+  while (off + 8 <= buf.length) {
+    const id = buf.toString("ascii", off, off + 4);
+    const size = buf.readUInt32LE(off + 4);
+    if (id === "fmt") {
+      rate = buf.readUInt32LE(off + 16);
+      bytesPerSec = buf.readUInt32LE(off + 20);
+    } else if (id === "data") {
+      return bytesPerSec > 0 ? Math.min(size, buf.length - off - 8) / bytesPerSec : 0;
+    }
+    off += 8 + size + (size % 2);
+  }
+  return 0;
+}
+
+/** Raw little-endian PCM16 mono WAV from samples — used for gap silence. */
+export function pcmWav(samples: Int16Array, rate = 16_000): Buffer {
+  const data = Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength);
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(36 + data.length, 4);
+  header.write("WAVE", 8, "ascii");
+  header.write("fmt ", 16, "ascii");
+  header.writeUInt32LE(16, 20);
+  header.writeUInt16LE(1, 24); // PCM
+  header.writeUInt16LE(1, 26); // mono
+  header.writeUInt32LE(rate, 28);
+  header.writeUInt32LE(rate * 2, 32);
+  header.writeUInt16LE(2, 36);
+  header.writeUInt16LE(16, 38);
+  header.write("data", 40, "ascii");
+  header.writeUInt32LE(data.length, 44);
+  return Buffer.concat([header, data]);
+}
+
 function safeId(id: string): string {
   return id.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 128) || "meeting";
+}
+
+interface MeetingState {
+  sessionId: string;
+  startedAt?: number;
+  /** seq → chunk audio as received (kept until stop). */
+  chunks: Map<number, Buffer>;
+  /** seq → wall-clock start of the chunk. */
+  starts: Map<number, number>;
+  /** Gap intervals [from,to] recorded between chunks. */
+  gaps: Array<[number, number]>;
+  diskWarned: boolean;
+}
+
+export interface MeetingDeps {
+  /** Recognize a WAV buffer → text ("" when empty/no-speech/hallucination). */
+  transcribe: (wav: Buffer) => Promise<string>;
+  /** Append raw text to the transcript file for this meeting. */
+  appendFile: (path: string, data: string) => Promise<void>;
+  /** Route recognized text to the session agent (one message per turn). */
+  routeToSession: (sessionId: string, text: string) => Promise<void> | void;
+  /** Reply to the app. Text only — implementations must not synthesize audio. */
+  replyToApp: (sessionId: string, text: string, meetingId: string) => Promise<void> | void;
+  now: () => number;
+  /** Write chunk audio to disk (mkdir included). Rejected failures are non-fatal. */
+  writeFile: (path: string, data: Buffer) => Promise<void>;
+  /** Concatenate stored WAVs into one m4a at outPath. */
+  assembleAudio: (files: string[], outPath: string) => Promise<void>;
+  /** Remove the per-chunk directory after a successful assemble. */
+  removeDir: (dir: string) => void;
+  /** List filenames in a directory ("" entries tolerated). */
+  listDir: (dir: string) => string[];
+  /** Bytes free on the app-dir volume, or null when unknown. */
+  freeSpace: () => number | null;
 }
 
 export class MeetingHandler {
   private deps: MeetingDeps;
   /** (meetingId, seq) already processed — idempotent against app retries. */
   private seen = new Set<string>();
-  private active = new Map<string, { sessionId: string; startedAt?: number }>();
+  private active = new Map<string, MeetingState>();
 
   constructor(deps: MeetingDeps) {
     this.deps = deps;
@@ -119,9 +237,37 @@ export class MeetingHandler {
     return join(getAppDir(), "meetings", `${safeId(meetingId)}.md`);
   }
 
+  /** Directory holding the per-chunk WAVs for a meeting. */
+  audioDir(meetingId: string): string {
+    return join(getAppDir(), "meetings", safeId(meetingId));
+  }
+
+  /** Assembled recording path for a meeting. */
+  recordingPath(meetingId: string): string {
+    return join(getAppDir(), "meetings", `${safeId(meetingId)}.m4a`);
+  }
+
   /** Ensure the meetings directory exists before the first append. */
   private ensureTranscriptDir(): void {
     mkdirSync(join(getAppDir(), "meetings"), { recursive: true });
+  }
+
+  /** Store chunk audio unless the volume is too full; warn once per meeting. */
+  private async storeChunk(state: MeetingState, meetingId: string, seq: number, wav: Buffer): Promise<void> {
+    const free = this.deps.freeSpace();
+    if (free !== null && free < MIN_FREE_BYTES) {
+      if (!state.diskWarned) {
+        state.diskWarned = true;
+        console.warn(`[PAILot] meeting ${meetingId}: disk low (${Math.round(free / 1024 / 1024)} MB free) — audio storage disabled for this meeting`);
+      }
+      return;
+    }
+    try {
+      await this.deps.writeFile(join(this.audioDir(meetingId), `${seq}.wav`), wav);
+      state.chunks.set(seq, wav); // only count what actually landed on disk
+    } catch (e) {
+      console.warn(`[PAILot] meeting ${meetingId} seq ${seq}: audio store failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /** Handle one inbound meeting_* message. Returns a log line or null. */
@@ -139,6 +285,10 @@ export class MeetingHandler {
         this.active.set(meetingId, {
           sessionId,
           startedAt: typeof msg.startedAt === "number" ? msg.startedAt : this.deps.now(),
+          chunks: new Map(),
+          starts: new Map(),
+          gaps: [],
+          diskWarned: false,
         });
         return `[PAILot] meeting ${meetingId} started (session ${sessionId})`;
       }
@@ -156,10 +306,18 @@ export class MeetingHandler {
         try {
           wav = Buffer.from(msg.audioBase64, "base64");
         } catch {
-          return `[PAILot] meeting ${meetingId} seq ${msg.seq}: bad audio — dropped`;
+          return "[PAILot] meeting ${meetingId} seq ${msg.seq}: bad audio — dropped";
         }
 
         const ts = typeof msg.startedAt === "number" ? msg.startedAt : this.deps.now();
+        let state = this.active.get(meetingId);
+        if (!state) {
+          state = { sessionId, startedAt: ts, chunks: new Map(), starts: new Map(), gaps: [], diskWarned: false };
+          this.active.set(meetingId, state);
+        }
+        state.starts.set(msg.seq, ts);
+        await this.storeChunk(state, meetingId, msg.seq, wav);
+
         let text = "";
         try {
           text = await this.deps.transcribe(wav);
@@ -169,8 +327,9 @@ export class MeetingHandler {
         if (!text) return `[PAILot] meeting ${meetingId} seq ${msg.seq}: empty transcript — dropped`;
 
         const stamp = formatTime(ts);
+        const offset = state.startedAt != null ? ` +${formatOffset(ts - state.startedAt)}` : "";
         this.ensureTranscriptDir();
-        await this.deps.appendFile(this.transcriptPath(meetingId), `[${stamp}] ${text}\n`);
+        await this.deps.appendFile(this.transcriptPath(meetingId), `[${stamp}${offset}] ${text}\n`);
         await this.deps.routeToSession(sessionId, `[PAILot:meeting] ${text}`);
         await this.deps.replyToApp(sessionId, `[Meeting ${stamp}] ${text}`, meetingId);
         return `[PAILot] meeting ${meetingId} seq ${msg.seq}: routed "${text}"`;
@@ -182,6 +341,8 @@ export class MeetingHandler {
         const from = typeof msg.startedAt === "number" ? msg.startedAt : this.deps.now();
         const to = typeof msg.endedAt === "number" ? msg.endedAt : this.deps.now();
         const reason = typeof msg.reason === "string" && msg.reason.trim() ? msg.reason.trim() : "unspecified";
+        const state = this.active.get(meetingId);
+        if (state) state.gaps.push([from, to]);
         this.ensureTranscriptDir();
         await this.deps.appendFile(
           this.transcriptPath(meetingId),
@@ -193,20 +354,70 @@ export class MeetingHandler {
       case "meeting_stop": {
         const meetingId = typeof msg.meetingId === "string" ? msg.meetingId : "";
         if (!meetingId) return "[PAILot] meeting_stop: missing meetingId — dropped";
+        const state = this.active.get(meetingId);
         this.active.delete(meetingId);
         // Drop the dedup set for this meeting so a reused id starts clean.
         for (const k of this.seen) {
           if (k.startsWith(`${meetingId}:`)) this.seen.delete(k);
         }
-        const path = this.transcriptPath(meetingId);
-        await this.deps.routeToSession(sessionId, `[PAILot:meeting] ended, transcript: ${path}`);
-        await this.deps.replyToApp(sessionId, `[Meeting ended] transcript: ${path}`, meetingId);
-        return `[PAILot] meeting ${meetingId} stopped (lastSeq ${msg.lastSeq ?? "?"}) → ${path}`;
+
+        const transcript = this.transcriptPath(meetingId);
+        let recording: string | null = null;
+        if (state && state.chunks.size > 0) {
+          const outPath = this.recordingPath(meetingId);
+          try {
+            const files = await this.collectFiles(state, meetingId);
+            await this.deps.assembleAudio(files, outPath);
+            recording = outPath;
+            this.deps.removeDir(this.audioDir(meetingId));
+          } catch (e) {
+            console.warn(`[PAILot] meeting ${meetingId}: audio assembly failed: ${e instanceof Error ? e.message : String(e)} — kept chunk files`);
+          }
+        }
+
+        const suffix = recording ? `, recording: ${recording}` : "";
+        await this.deps.routeToSession(sessionId, `[PAILot:meeting] ended, transcript: ${transcript}${suffix}`);
+        await this.deps.replyToApp(sessionId, `[Meeting ended] transcript: ${transcript}${suffix}`, meetingId);
+        return `[PAILot] meeting ${meetingId} stopped (lastSeq ${msg.lastSeq ?? "?"}) → ${transcript}${recording ? ` + ${recording}` : ""}`;
       }
 
       default:
         return `[PAILot] unknown meeting type "${type}" — dropped`;
     }
+  }
+
+  /** Ordered WAV list for ffmpeg concat: stored chunks by seq, silence for gaps. */
+  private async collectFiles(state: MeetingState, meetingId: string): Promise<string[]> {
+    const dir = this.audioDir(meetingId);
+    const files: string[] = [];
+    // Prefer what is actually on disk (write failures skipped it), in seq order.
+    let onDisk: number[];
+    try {
+      onDisk = this.deps.listDir(dir)
+        .filter((f) => /^\d+\.wav$/.test(f))
+        .map((f) => Number(f.slice(0, -4)))
+        .sort((a, b) => a - b);
+    } catch {
+      onDisk = [...state.chunks.keys()].sort((a, b) => a - b);
+    }
+    if (!onDisk.length) return [];
+
+    let cursor = state.startedAt ?? state.starts.get(onDisk[0]) ?? 0;
+    for (const seq of onDisk) {
+      const start = state.starts.get(seq) ?? cursor;
+      if (start > cursor) {
+        // Fill the gap with silence so transcript offsets match the recording.
+        const gapMs = Math.min(start - cursor, 60_000);
+        const silPath = join(dir, `gap-${cursor}.wav`);
+        try {
+          await this.deps.writeFile(silPath, pcmWav(new Int16Array(Math.floor((gapMs / 1000) * 16_000))));
+          files.push(silPath);
+        } catch { /* silence best-effort; offsets stay close */ }
+      }
+      files.push(join(dir, `${seq}.wav`));
+      cursor = Math.max(cursor, start);
+    }
+    return files;
   }
 }
 
@@ -221,5 +432,13 @@ export function createMeetingHandler(
     routeToSession,
     replyToApp,
     now: () => Date.now(),
+    writeFile: async (path, data) => {
+      mkdirSync(join(path, ".."), { recursive: true });
+      await writeFile(path, data);
+    },
+    assembleAudio: defaultAssembleAudio,
+    removeDir: (dir) => { rmSync(dir, { recursive: true, force: true }); },
+    listDir: (dir) => readdirSync(dir),
+    freeSpace: () => defaultFreeSpace(getAppDir()),
   });
 }
