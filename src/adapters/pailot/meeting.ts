@@ -9,10 +9,22 @@
  *
  * Hub → app: ordinary text messages prefixed `[Meeting HH:MM:SS] `, flagged
  * `meeting:true` + `meetingId`. Text only — never audio/TTS.
- * Hub → session agent: one message per recognized turn, prefixed
- * `[PAILot:meeting] `. Per-turn (not batched until stop): lowest latency, and
- * the agent can react mid-meeting; batching would delay every turn to the end.
- * On stop: `"[PAILot:meeting] ended, transcript: <path>, recording: <path>"`.
+ * Transcription: turns that belong to one sentence group are transcribed as
+ * ONE concatenated WAV (cap 25 s, re-run on the growing group as each turn
+ * arrives), not chunk by chunk — Whisper needs sentence context. Whisper gets
+ * the last ~200 chars of this meeting's flushed transcript as initial prompt,
+ * and the language is locked after the first confident detection (p >= 0.8).
+ * Transcript choice: per-turn lines are written when the group flushes; the
+ * merged text is split back over the turns by word count proportional to each
+ * turn's audio duration, each line keeping its own timestamp/offset (a gap
+ * marker also flushes the group so file order stays chronological).
+ * Hub → session agent: turns are merged into one routed message until the text
+ * ends a sentence (., ?, !, …) AND ~2.5 s pass without a new turn, or a hard
+ * cap (20 s / 400 chars) is reached — continuous speech split by short breaths
+ * must not arrive as several agent messages. The transcript file keeps the
+ * per-turn lines (with timestamps) as today; only routing to the session and
+ * the app echo are merged. On stop the open buffer is flushed before the
+ * `"[PAILot:meeting] ended, transcript: <path>, recording: <path>"` message.
  *
  * Transcript: `<appDir>/meetings/<meetingId>.md`, append-only, lines
  * `[HH:MM:SS +MM:SS] text` and `[HH:MM:SS-HH:MM:SS] -- gap (reason) --`. The
@@ -38,7 +50,7 @@ import { writeFile, unlink } from "node:fs/promises";
 import { getAppDir } from "../../core/persistence.js";
 import { appendPrivate } from "../../core/private-file.js";
 import { resolveFfmpegBin } from "../../core/bins.js";
-import { transcribeFile, noSpeechReply, isHallucination, cleanTranscript, type SttResult } from "../../core/stt.js";
+import { transcribeFile, noSpeechReply, isHallucination, cleanTranscript, type SttResult, type TranscribeOpts } from "../../core/stt.js";
 
 export interface MeetingMessage {
   type?: string;
@@ -111,19 +123,58 @@ export function defaultFreeSpace(dir: string): number | null {
 }
 
 /** Default transcribe: temp-file → whisper.cpp path used by voice, language auto, no restriction. */
-export async function defaultTranscribe(wav: Buffer): Promise<string> {
+export async function defaultTranscribe(wav: Buffer, opts: TranscribeOpts = {}): Promise<MeetingTranscript> {
   const tmp = join(tmpdir(), `pailot-meeting-${randomBytes(6).toString("hex")}.wav`);
   let res: SttResult;
   try {
     await writeFile(tmp, wav);
-    res = await transcribeFile(tmp);
+    res = await transcribeFile(tmp, undefined, opts);
   } finally {
     await unlink(tmp).catch(() => {});
   }
-  if (res.noSpeech) return "";
+  const meta = { lang: res.lang, langProb: res.langProb };
+  if (res.noSpeech) return { text: "", ...meta };
   const cleaned = cleanTranscript(res.text ?? "");
-  if (!cleaned || isHallucination(cleaned)) return "";
-  return cleaned;
+  if (!cleaned || isHallucination(cleaned)) return { text: "", ...meta };
+  return { text: cleaned, ...meta };
+}
+
+/** STT result with the language evidence used for the per-meeting language lock. */
+export interface MeetingTranscript { text: string; lang?: string; langProb?: number | null }
+
+/** Concatenate WAVs of one format into one WAV; falls back to raw concat for non-WAV input. */
+export function concatWavs(wavs: Buffer[]): Buffer {
+  if (wavs.length === 1) return wavs[0];
+  const pcm: Buffer[] = [];
+  for (const b of wavs) {
+    const d = wavData(b);
+    if (!d) return Buffer.concat(wavs);
+    pcm.push(d);
+  }
+  const data = Buffer.concat(pcm);
+  const out = Buffer.from(wavs[0].subarray(0, 44));
+  // Canonical 44-byte header only; anything else falls back to rebuilding at 16 kHz.
+  if (wavHeaderEnd(wavs[0]) !== 44) return pcmWav(new Int16Array(data.buffer, data.byteOffset, data.length >> 1));
+  out.writeUInt32LE(36 + data.length, 4);
+  out.writeUInt32LE(data.length, 40);
+  return Buffer.concat([out, data]);
+}
+
+function wavHeaderEnd(buf: Buffer): number {
+  let off = 12;
+  while (off + 8 <= buf.length) {
+    if (buf.toString("ascii", off, off + 4) === "data") return off + 8;
+    off += 8 + buf.readUInt32LE(off + 4) + (buf.readUInt32LE(off + 4) % 2);
+  }
+  return -1;
+}
+
+function wavData(buf: Buffer): Buffer | null {
+  if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") return null;
+  const start = wavHeaderEnd(buf);
+  if (start < 0) return null;
+  const size = buf.readUInt32LE(start - 4);
+  return buf.subarray(start, Math.min(start + size, buf.length));
 }
 
 /**
@@ -233,14 +284,18 @@ interface MeetingState {
   /** Gap intervals [from,to] recorded between chunks. */
   gaps: Array<[number, number]>;
   diskWarned: boolean;
+  /** Language locked after the first confident detection (p >= LANG_LOCK_PROB). */
+  lang?: string;
+  /** Tail of the flushed transcript text, fed to Whisper as initial prompt. */
+  tail: string;
 }
 
 export interface MeetingDeps {
   /** Recognize a WAV buffer → text ("" when empty/no-speech/hallucination). */
-  transcribe: (wav: Buffer) => Promise<string>;
+  transcribe: (wav: Buffer, opts?: TranscribeOpts) => Promise<string | MeetingTranscript>;
   /** Append raw text to the transcript file for this meeting. */
   appendFile: (path: string, data: string) => Promise<void>;
-  /** Route recognized text to the session agent (one message per turn). */
+  /** Route recognized text to the session agent (one message per merged sentence group). */
   routeToSession: (sessionId: string, text: string) => Promise<void> | void;
   /** Reply to the app. Text only — implementations must not synthesize audio. */
   replyToApp: (sessionId: string, text: string, meetingId: string) => Promise<void> | void;
@@ -257,11 +312,52 @@ export interface MeetingDeps {
   freeSpace: () => number | null;
 }
 
+/** Sentence-final punctuation (incl. ellipsis) — marks a complete utterance. */
+const SENTENCE_END = /[.?!…]\s*$/;
+
+/** Idle gap after which a sentence-complete buffer is routed (ms). */
+export const MEETING_FLUSH_IDLE_MS = 2500;
+/** Hard cap: force-route even without sentence end (ms since first buffered turn). */
+export const MEETING_MAX_BUFFER_MS = 20_000;
+/** Hard cap: force-route even without sentence end (chars of buffered text). */
+export const MEETING_MAX_BUFFER_CHARS = 400;
+/** Max audio sent to STT in one call (ms); a longer group is flushed first. */
+export const MEETING_MAX_AUDIO_MS = 25_000;
+/** Language-ID probability at which the meeting language is locked. */
+export const MEETING_LANG_LOCK_PROB = 0.8;
+/** Chars of transcript tail passed to Whisper as initial prompt. */
+export const MEETING_PROMPT_CHARS = 200;
+
+interface GroupTurn { seq: number; ts: number; wav: Buffer; durMs: number }
+interface Group { turns: GroupTurn[]; text: string; firstAt: number; lastAt: number }
+
+/** Split merged text over turns by word count proportional to audio duration. */
+export function splitProportional(text: string, durs: number[]): string[] {
+  const words = text.split(/\s+/).filter(Boolean);
+  const n = durs.length;
+  if (n <= 1) return [text];
+  const total = durs.reduce((a, b) => a + b, 0);
+  const w = total > 0 ? durs : durs.map(() => 1);
+  const wt = w.reduce((a, b) => a + b, 0);
+  const out: string[] = [];
+  let acc = 0;
+  let prevEnd = 0;
+  for (let i = 0; i < n; i++) {
+    acc += w[i];
+    const end = i === n - 1 ? words.length : Math.round((acc / wt) * words.length);
+    out.push(words.slice(prevEnd, end).join(" "));
+    prevEnd = end;
+  }
+  return out;
+}
+
 export class MeetingHandler {
   private deps: MeetingDeps;
   /** (meetingId, seq) already processed — idempotent against app retries. */
   private seen = new Set<string>();
   private active = new Map<string, MeetingState>();
+  /** Per-meeting merge buffer: fragments awaiting a sentence end + idle gap. */
+  private buffers = new Map<string, Group>();
 
   constructor(deps: MeetingDeps) {
     this.deps = deps;
@@ -324,6 +420,7 @@ export class MeetingHandler {
           durations: new Map(),
           gaps: [],
           diskWarned: false,
+          tail: "",
         });
         return `[PAILot] meeting ${meetingId} started (session ${sessionId})`;
       }
@@ -347,7 +444,7 @@ export class MeetingHandler {
         const ts = typeof msg.startedAt === "number" ? msg.startedAt : this.deps.now();
         let state = this.active.get(meetingId);
         if (!state) {
-          state = { sessionId, startedAt: ts, chunks: new Map(), starts: new Map(), durations: new Map(), gaps: [], diskWarned: false };
+          state = { sessionId, startedAt: ts, chunks: new Map(), starts: new Map(), durations: new Map(), gaps: [], diskWarned: false, tail: "" };
           this.active.set(meetingId, state);
         }
         state.starts.set(msg.seq, ts);
@@ -357,34 +454,7 @@ export class MeetingHandler {
         );
         await this.storeChunk(state, meetingId, msg.seq, wav);
 
-        let text = "";
-        try {
-          text = await this.deps.transcribe(wav);
-        } catch (e) {
-          return `[PAILot] meeting ${meetingId} seq ${msg.seq}: transcribe failed: ${e instanceof Error ? e.message : String(e)}`;
-        }
-        if (!text) return `[PAILot] meeting ${meetingId} seq ${msg.seq}: empty transcript — dropped`;
-
-        // Noise annotations (*thud*, [Music], ♪ …) are not speech: keep them out
-        // of the session and the transcript file.
-        if (isNoiseAnnotation(text)) {
-          return `[PAILot] meeting ${meetingId} seq ${msg.seq}: noise annotation "${text}" — dropped`;
-        }
-
-        // Whisper boilerplate on near-silent clips ("Amen.", "Thank you."): drop
-        // only when the chunk itself is short or quiet.
-        const durationMs = typeof msg.durationMs === "number" ? msg.durationMs : undefined;
-        if (isShortHallucination(text, { durationMs })) {
-          return `[PAILot] meeting ${meetingId} seq ${msg.seq}: hallucination "${text}" on short chunk — dropped`;
-        }
-
-        const stamp = formatTime(ts);
-        const offset = state.startedAt != null ? ` +${formatOffset(ts - state.startedAt)}` : "";
-        this.ensureTranscriptDir();
-        await this.deps.appendFile(this.transcriptPath(meetingId), `[${stamp}${offset}] ${text}\n`);
-        await this.deps.routeToSession(sessionId, `[PAILot:meeting] ${text}`);
-        await this.deps.replyToApp(sessionId, `[Meeting ${stamp}] ${text}`, meetingId);
-        return `[PAILot] meeting ${meetingId} seq ${msg.seq}: routed "${text}"`;
+        return await this.addTurn(meetingId, sessionId, state, { seq: msg.seq, ts, wav, durMs: state.durations.get(msg.seq) ?? 0 }, typeof msg.durationMs === "number");
       }
 
       case "meeting_gap": {
@@ -395,6 +465,7 @@ export class MeetingHandler {
         const reason = typeof msg.reason === "string" && msg.reason.trim() ? msg.reason.trim() : "unspecified";
         const state = this.active.get(meetingId);
         if (state) state.gaps.push([from, to]);
+        await this.flushBuffer(meetingId, sessionId, this.deps.now());
         this.ensureTranscriptDir();
         await this.deps.appendFile(
           this.transcriptPath(meetingId),
@@ -407,12 +478,14 @@ export class MeetingHandler {
         const meetingId = typeof msg.meetingId === "string" ? msg.meetingId : "";
         if (!meetingId) return "[PAILot] meeting_stop: missing meetingId — dropped";
         const state = this.active.get(meetingId);
-        this.active.delete(meetingId);
         // Drop the dedup set for this meeting so a reused id starts clean.
         for (const k of this.seen) {
           if (k.startsWith(`${meetingId}:`)) this.seen.delete(k);
         }
 
+        // Flush any incomplete utterance still in the merge buffer.
+        await this.flushBuffer(meetingId, sessionId, this.deps.now());
+        this.active.delete(meetingId);
         const transcript = this.transcriptPath(meetingId);
         let recording: string | null = null;
         if (state && state.chunks.size > 0) {
@@ -471,6 +544,81 @@ export class MeetingHandler {
       cursor = Math.max(cursor, start + (state.durations.get(seq) ?? 0));
     }
     return files;
+  }
+
+  /** Transcribe the group plus this turn as one WAV, then apply the flush rule. */
+  private async addTurn(meetingId: string, sessionId: string, state: MeetingState, turn: GroupTurn, durGiven: boolean): Promise<string> {
+    const { seq, ts } = turn;
+    let group = this.buffers.get(meetingId);
+    // The speaker paused after a finished sentence, or the audio cap is hit: route first.
+    if (group) {
+      const audioMs = group.turns.reduce((a, t) => a + t.durMs, 0);
+      if ((SENTENCE_END.test(group.text) && ts - group.lastAt >= MEETING_FLUSH_IDLE_MS) || audioMs + turn.durMs > MEETING_MAX_AUDIO_MS) {
+        await this.flushBuffer(meetingId, "", ts);
+        group = undefined;
+      }
+    }
+    const turns = [...(group?.turns ?? []), turn];
+    const wav = concatWavs(turns.map((t) => t.wav));
+    const totalMs = turns.reduce((a, t) => a + t.durMs, 0);
+
+    let text = "";
+    try {
+      const r = await this.deps.transcribe(wav, {
+        prompt: state.tail.slice(-MEETING_PROMPT_CHARS).trim() || undefined,
+        language: state.lang,
+      });
+      const res: MeetingTranscript = typeof r === "string" ? { text: r } : r;
+      text = res.text;
+      if (!state.lang && res.lang && typeof res.langProb === "number" && res.langProb >= MEETING_LANG_LOCK_PROB) {
+        state.lang = res.lang;
+      }
+    } catch (e) {
+      return `[PAILot] meeting ${meetingId} seq ${seq}: transcribe failed: ${e instanceof Error ? e.message : String(e)}`;
+    }
+    if (!text) return `[PAILot] meeting ${meetingId} seq ${seq}: empty transcript — dropped`;
+
+    // Noise annotations (*thud*, [Music], ♪ …) are not speech: keep them out
+    // of the session and the transcript file.
+    if (isNoiseAnnotation(text)) {
+      return `[PAILot] meeting ${meetingId} seq ${seq}: noise annotation "${text}" — dropped`;
+    }
+
+    // Whisper boilerplate on near-silent clips ("Amen.", "Thank you."): drop
+    // only when the audio itself is short or quiet.
+    const durationMs = durGiven || totalMs > 0 ? totalMs : undefined;
+    if (isShortHallucination(text, { durationMs })) {
+      return `[PAILot] meeting ${meetingId} seq ${seq}: hallucination "${text}" on short chunk — dropped`;
+    }
+
+    if (group) { group.turns = turns; group.text = text; group.lastAt = ts; }
+    else { group = { turns, text, firstAt: ts, lastAt: ts }; this.buffers.set(meetingId, group); }
+    // A trailing fragment with no successor is flushed by meeting_stop.
+    if (ts - group.firstAt >= MEETING_MAX_BUFFER_MS || group.text.length >= MEETING_MAX_BUFFER_CHARS) {
+      await this.flushBuffer(meetingId, sessionId, ts);
+    }
+    return `[PAILot] meeting ${meetingId} seq ${seq}: buffered "${text}"`;
+  }
+
+  /** Write per-turn transcript lines, route the group as one message, clear it. No-op when empty. */
+  private async flushBuffer(meetingId: string, sessionId: string, ts: number): Promise<void> {
+    const buf = this.buffers.get(meetingId);
+    this.buffers.delete(meetingId);
+    if (!buf || !buf.text.trim()) return;
+    const active = this.active.get(meetingId);
+    const parts = splitProportional(buf.text, buf.turns.map((t) => t.durMs));
+    this.ensureTranscriptDir();
+    for (let i = 0; i < buf.turns.length; i++) {
+      if (!parts[i]) continue;
+      const t = buf.turns[i].ts;
+      const offset = active?.startedAt != null ? ` +${formatOffset(t - active.startedAt)}` : "";
+      await this.deps.appendFile(this.transcriptPath(meetingId), `[${formatTime(t)}${offset}] ${parts[i]}\n`);
+    }
+    if (active) active.tail = (active.tail + " " + buf.text).slice(-MEETING_PROMPT_CHARS * 2);
+    const sid = sessionId || active?.sessionId || "";
+    if (!sid) return;
+    await this.deps.routeToSession(sid, `[PAILot:meeting] ${buf.text}`);
+    await this.deps.replyToApp(sid, `[Meeting ${formatTime(ts)}] ${buf.text}`, meetingId);
   }
 }
 
