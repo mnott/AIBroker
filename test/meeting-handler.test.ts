@@ -208,6 +208,48 @@ test("missing fields are dropped with a reason", async () => {
   assert.equal(deps.captured.routed.length, 0);
 });
 
+test("delivered text carries [PAILot:meeting] exactly once (no double prefix)", async () => {
+  // Regression: the hub used to re-tag meeting turns as "[PAILot] [PAILot:meeting] …"
+  // because commands.ts only recognised [PAILot] and [PAILot:voice] as channel tags.
+  const deps = makeDeps("hello");
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0 + 1_000, audioBase64: AUDIO, sessionId: "s1" });
+  const delivered = deps.captured.routed[0].split("|")[1];
+  assert.equal(delivered.startsWith("[PAILot:meeting] "), true);
+  assert.equal(delivered.match(/\[PAILot/g)?.length, 1);
+});
+
+test("noise annotation (*thud*, [Music], ♪) is dropped — not routed, replied, or appended", async () => {
+  for (const noise of ["*thud*", "[Music]", "(coughs)", "[BLANK_AUDIO]", "♪"]) {
+    const deps = makeDeps(noise);
+    const h = new MeetingHandler(deps);
+    await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+    const line = await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 5, startedAt: T0 + 2_000, audioBase64: AUDIO, sessionId: "s1" });
+    assert.match(line!, /noise annotation .* — dropped/, `should drop "${noise}"`);
+    assert.equal(deps.captured.routed.length, 0, `"${noise}" must not reach the session`);
+    assert.equal(deps.captured.replies.length, 0);
+  }
+});
+
+test("short-chunk Whisper hallucination (\"Amen.\" on a 1 s clip) is dropped", async () => {
+  const deps = makeDeps("Amen.");
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  const line = await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 6, startedAt: T0 + 2_000, durationMs: 1_000, audioBase64: AUDIO, sessionId: "s1" });
+  assert.match(line!, /hallucination .* — dropped/);
+  assert.equal(deps.captured.routed.length, 0);
+});
+
+test("a real \"Amen.\" on a long chunk survives", async () => {
+  const deps = makeDeps("Amen.");
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  const line = await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 7, startedAt: T0 + 2_000, durationMs: 5_000, audioBase64: AUDIO, sessionId: "s1" });
+  assert.match(line!, /routed/);
+  assert.equal(deps.captured.routed.length, 1);
+});
+
 test("isMeetingMessage gates the four wire types only", () => {
   assert.equal(isMeetingMessage("meeting_start"), true);
   assert.equal(isMeetingMessage("meeting_chunk"), true);

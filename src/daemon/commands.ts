@@ -1053,8 +1053,9 @@ export function createHubCommandHandler(): (
       textToDeliver = text.replace(/^!/, "");
     } else if (trimmedText.startsWith("/")) {
       textToDeliver = text;
-    } else if (/^\[(?:PAILot|Whazaa|Telex)(?::voice)?\]/.test(trimmedText)) {
-      // Already prefixed (e.g. voice batch adds [PAILot:voice] before routing) — pass through
+    } else if (/^\[(?:PAILot|Whazaa|Telex)(?::(?:voice|meeting))?\]/.test(trimmedText)) {
+      // Already prefixed (e.g. voice batch adds [PAILot:voice], meeting turns
+      // arrive as [PAILot:meeting] before routing) — pass through, do not re-tag
       textToDeliver = text;
     } else if (/^\[(?:Voice note|Audio)\]:/.test(trimmedText)) {
       textToDeliver = `[${tag}:voice] ${text}`;

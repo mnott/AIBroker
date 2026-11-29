@@ -126,6 +126,40 @@ export async function defaultTranscribe(wav: Buffer): Promise<string> {
   return cleaned;
 }
 
+/**
+ * Whisper annotates noise/silence with bracketed or starred tokens (*thud*,
+ * [Music], (coughs), ♪) instead of words. A turn made only of such an
+ * annotation carries no speech — drop it before it reaches the session.
+ */
+export function isNoiseAnnotation(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  // Whole turn is one bracketed/starred parenthetical annotation.
+  if (/^[*[(][^\s[\]()*]+[*)]$/.test(t)) return true;
+  // Music glyphs only (♪, ♫).
+  if (/^[♪♫\s]+$/.test(t)) return true;
+  // Strip every annotation token; what remains must have no letters/digits.
+  const stripped = t.replace(/[*[(][^\s[\]()*]+[*)]/g, "").replace(/[♪♫]/g, "");
+  if (stripped.trim() && !/[\p{L}\p{N}]/u.test(stripped)) return true;
+  return false;
+}
+
+/**
+ * Whisper hallucinations on near-silent clips: short boilerplate that the model
+ * emits when there is nothing to hear. Only drop them when the audio itself is
+ * weak (short chunk and/or low speech energy) — a real "Amen." in a church
+ * service must survive.
+ */
+export function isShortHallucination(text: string, opts: { durationMs?: number; rms?: number | null }): boolean {
+  const t = text.trim();
+  if (!/^(amen|thank you\.?|thanks for watching\.?|you\.?|bye\.?|goodbye\.?)$/i.test(t)) return false;
+  const short = opts.durationMs !== undefined && opts.durationMs < 2000;
+  const quiet = opts.rms !== null && opts.rms !== undefined && opts.rms < 0.012;
+  // No audio evidence available: trust the text (matches voice path behaviour).
+  if (opts.durationMs === undefined && (opts.rms === null || opts.rms === undefined)) return false;
+  return short || quiet;
+}
+
 function pad(n: number): string {
   return String(n).padStart(2, "0");
 }
@@ -330,6 +364,19 @@ export class MeetingHandler {
           return `[PAILot] meeting ${meetingId} seq ${msg.seq}: transcribe failed: ${e instanceof Error ? e.message : String(e)}`;
         }
         if (!text) return `[PAILot] meeting ${meetingId} seq ${msg.seq}: empty transcript — dropped`;
+
+        // Noise annotations (*thud*, [Music], ♪ …) are not speech: keep them out
+        // of the session and the transcript file.
+        if (isNoiseAnnotation(text)) {
+          return `[PAILot] meeting ${meetingId} seq ${msg.seq}: noise annotation "${text}" — dropped`;
+        }
+
+        // Whisper boilerplate on near-silent clips ("Amen.", "Thank you."): drop
+        // only when the chunk itself is short or quiet.
+        const durationMs = typeof msg.durationMs === "number" ? msg.durationMs : undefined;
+        if (isShortHallucination(text, { durationMs })) {
+          return `[PAILot] meeting ${meetingId} seq ${msg.seq}: hallucination "${text}" on short chunk — dropped`;
+        }
 
         const stamp = formatTime(ts);
         const offset = state.startedAt != null ? ` +${formatOffset(ts - state.startedAt)}` : "";
