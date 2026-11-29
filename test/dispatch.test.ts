@@ -18,7 +18,7 @@ import {
   TASK_PREFIX,
   type DispatchDeps,
 } from "../src/daemon/dispatch.js";
-import { buildClaudeInvocation, findCuratedPaiProject, invalidatePaiProjectCache, __setPaiProjectFetcher, type PaiProject } from "../src/daemon/pai-projects.js";
+import { buildClaudeInvocation, findCuratedPaiProject, invalidatePaiProjectCache, sessionLabel, __setPaiProjectFetcher, type PaiProject } from "../src/daemon/pai-projects.js";
 
 // The redrive freshness gate fetches the trailer's task through the real
 // token-protected path; without a token every lookup fails "no authorisation"
@@ -261,6 +261,33 @@ test("launchResolvedPaiProject: sessionName names the tab and outranks configure
   // Without sessionName the project's own label names the tab (unchanged).
   const plain = buildClaudeInvocation(p, { env: {} });
   assert.match(plain, /--name 'MDF - Webseiten'/); // sessionLabel picks the display name
+});
+
+test("sessionLabel: a directory-derived display name never names the tab", () => {
+  // jobs-matthias is registered with displayName "09 - Job Search" — the folder
+  // basename. On the Mac `pai "Jobs Matthias"` names the session after the
+  // project, so the hub must do the same: humanise the alias, not the folder.
+  const dirDerived: PaiProject = {
+    name: "jobs-matthias",
+    names: ["jobs-matthias"],
+    slug: "09-job-search",
+    displayName: "09 - Job Search",
+    rootPath: "/Users/x/Jobs/09 - Job Search",
+    sessionCount: 0,
+    lastActive: "",
+  };
+  assert.equal(sessionLabel(dirDerived), "Jobs Matthias");
+
+  // A curated display name that is NOT the folder basename still wins.
+  const curated: PaiProject = { ...websites(), rootPath: "/dev/ai/some-folder" };
+  assert.equal(sessionLabel(curated), "MDF - Webseiten");
+
+  // A persistent configured name outranks everything (unchanged rule).
+  assert.equal(sessionLabel(dirDerived, { PAI_SESSION_NAME: "Jobs Matthias" }), "Jobs Matthias");
+
+  // No display name at all -> the humanised project name, never the raw slug.
+  const bare: PaiProject = { ...dirDerived, displayName: dirDerived.slug };
+  assert.equal(sessionLabel(bare), "Jobs Matthias");
 });
 
 test("--no-spawn with no live session -> skipped", async () => {

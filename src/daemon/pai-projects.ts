@@ -14,7 +14,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, basename } from "node:path";
 import { log } from "../core/log.js";
 import { loadJson, saveJson } from "../core/json-store.js";
 import { createClaudeSession } from "../adapters/iterm/sessions.js";
@@ -406,9 +406,31 @@ export function sessionLabel(
   env: Record<string, string> = {},
 ): string {
   if (env.PAI_SESSION_NAME) return env.PAI_SESSION_NAME;
-  if (project.displayName && project.displayName !== project.slug) return project.displayName;
+  // A directory-derived label is never what the operator sees on the Mac:
+  // `pai "Jobs Matthias"` names the session after the project, not after the
+  // folder ("09 - Job Search"). When the registry's display name IS the folder
+  // basename, humanise the project alias instead — the same name the CLI gives.
+  const dirLabel = basename(project.rootPath);
+  if (project.displayName && project.displayName !== project.slug) {
+    if (project.displayName === dirLabel) return humanizeProjectName(project.name);
+    return project.displayName;
+  }
   const alias = project.names.find((n) => n !== project.name && n.toLowerCase() === project.name.toLowerCase());
-  return alias || project.name || project.displayName;
+  return humanizeProjectName(alias || project.name || project.displayName);
+}
+
+/**
+ * The Mac CLI's naming for a project with no persistent session name: the
+ * project identifier as words ("jobs-matthias" -> "Jobs Matthias"). Hyphens,
+ * underscores and dots are word breaks; leading numeric prefixes ("09") stay
+ * lower because they read as numbering, not capitalisation.
+ */
+export function humanizeProjectName(name: string): string {
+  return name
+    .split(/[-_.\s]+/)
+    .filter(Boolean)
+    .map((w) => (/^\d+$/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join(" ");
 }
 
 /**
