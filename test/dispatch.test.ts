@@ -8,8 +8,8 @@ import "./home-guard.js";
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, rmSync, readdirSync, utimesSync, mkdirSync, writeFileSync, unlinkSync } from "node:fs";
-import { homedir } from "node:os";
+import { readFileSync, rmSync, readdirSync, utimesSync, mkdirSync, writeFileSync, unlinkSync, mkdtempSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   dispatch,
@@ -19,6 +19,7 @@ import {
   type DispatchDeps,
 } from "../src/daemon/dispatch.js";
 import { buildClaudeInvocation, findCuratedPaiProject, invalidatePaiProjectCache, sessionLabel, __setPaiProjectFetcher, type PaiProject } from "../src/daemon/pai-projects.js";
+import { setAppDir, setPersistentSessionName, setSessionProject } from "../src/core/persistence.js";
 
 // The redrive freshness gate fetches the trailer's task through the real
 // token-protected path; without a token every lookup fails "no authorisation"
@@ -263,31 +264,47 @@ test("launchResolvedPaiProject: sessionName names the tab and outranks configure
   assert.match(plain, /--name 'MDF - Webseiten'/); // sessionLabel picks the display name
 });
 
-test("sessionLabel: a directory-derived display name never names the tab", () => {
+test("sessionLabel: a persistent session name in the directory names the tab", async () => {
   // jobs-matthias is registered with displayName "09 - Job Search" — the folder
-  // basename. On the Mac `pai "Jobs Matthias"` names the session after the
-  // project, so the hub must do the same: humanise the alias, not the folder.
-  const dirDerived: PaiProject = {
-    name: "jobs-matthias",
-    names: ["jobs-matthias"],
-    slug: "09-job-search",
-    displayName: "09 - Job Search",
-    rootPath: "/Users/x/Jobs/09 - Job Search",
-    sessionCount: 0,
-    lastActive: "",
-  };
-  assert.equal(sessionLabel(dirDerived), "Jobs Matthias");
+  // basename. A human already renamed a session there to "Jobs Matthias"; that
+  // is what `pai <name>` resolves against, so the hub must launch under it.
+  const app = mkdtempSync(join(tmpdir(), "aib-label-"));
+  try {
+    setAppDir(app);
+    const dirDerived: PaiProject = {
+      name: "jobs-matthias",
+      names: ["jobs-matthias"],
+      slug: "09-job-search",
+      displayName: "09 - Job Search",
+      rootPath: "/Users/x/Jobs/09 - Job Search",
+      sessionCount: 0,
+      lastActive: "",
+    };
+    setPersistentSessionName("sess-1", "Jobs Matthias");
+    setSessionProject("sess-1", dirDerived.rootPath);
+    assert.equal(sessionLabel(dirDerived), "Jobs Matthias");
 
-  // A curated display name that is NOT the folder basename still wins.
-  const curated: PaiProject = { ...websites(), rootPath: "/dev/ai/some-folder" };
-  assert.equal(sessionLabel(curated), "MDF - Webseiten");
+    // AIBroker (name 'broker', displayName = folder basename) must NOT become
+    // "Broker": with no persistent name it keeps the registry's display name.
+    const broker: PaiProject = {
+      name: "broker", names: ["broker"], slug: "aibroker",
+      displayName: "AIBroker", rootPath: "/dev/ai/AIBroker",
+      sessionCount: 0, lastActive: "",
+    };
+    assert.equal(sessionLabel(broker), "AIBroker");
 
-  // A persistent configured name outranks everything (unchanged rule).
-  assert.equal(sessionLabel(dirDerived, { PAI_SESSION_NAME: "Jobs Matthias" }), "Jobs Matthias");
+    // A persistent name for a DIFFERENT directory does not leak into this one.
+    setPersistentSessionName("sess-2", "Jobs Grazyna");
+    setSessionProject("sess-2", "/Users/x/Jobs/08 - Job Search Grazyna");
+    assert.equal(sessionLabel(broker), "AIBroker");
 
-  // No display name at all -> the humanised project name, never the raw slug.
-  const bare: PaiProject = { ...dirDerived, displayName: dirDerived.slug };
-  assert.equal(sessionLabel(bare), "Jobs Matthias");
+    // A curated display name with no persistent name still wins (unchanged).
+    const curated: PaiProject = { ...websites(), rootPath: "/dev/ai/some-folder" };
+    assert.equal(sessionLabel(curated), "MDF - Webseiten");
+
+    // A configured PAI_SESSION_NAME outranks everything (unchanged rule).
+    assert.equal(sessionLabel(dirDerived, { PAI_SESSION_NAME: "Other" }), "Other");
+  } finally { rmSync(app, { recursive: true, force: true }); }
 });
 
 test("--no-spawn with no live session -> skipped", async () => {

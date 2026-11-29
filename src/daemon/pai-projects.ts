@@ -14,9 +14,10 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, basename } from "node:path";
+import { join } from "node:path";
 import { log } from "../core/log.js";
 import { loadJson, saveJson } from "../core/json-store.js";
+import { getAllPersistentSessionNames, getSessionProjects } from "../core/persistence.js";
 import { createClaudeSession } from "../adapters/iterm/sessions.js";
 
 const execFileAsync = promisify(execFile);
@@ -406,31 +407,41 @@ export function sessionLabel(
   env: Record<string, string> = {},
 ): string {
   if (env.PAI_SESSION_NAME) return env.PAI_SESSION_NAME;
-  // A directory-derived label is never what the operator sees on the Mac:
-  // `pai "Jobs Matthias"` names the session after the project, not after the
-  // folder ("09 - Job Search"). When the registry's display name IS the folder
-  // basename, humanise the project alias instead — the same name the CLI gives.
-  const dirLabel = basename(project.rootPath);
-  if (project.displayName && project.displayName !== project.slug) {
-    if (project.displayName === dirLabel) return humanizeProjectName(project.name);
-    return project.displayName;
+  // A human has already named a session in this directory — "Jobs Matthias"
+  // for the folder "09 - Job Search". That name is what `pai <name>` resolves
+  // against and what the operator expects the new tab to answer to, so it wins
+  // over anything the registry derived (a folder basename like "09 - Job
+  // Search", or a short alias like "broker" for AIBroker). The store pairs
+  // names with the cwd each was renamed in, so matching is by directory.
+  if (project.rootPath) {
+    const named = persistentNameForDir(project.rootPath);
+    if (named) return named;
   }
+  if (project.displayName && project.displayName !== project.slug) return project.displayName;
   const alias = project.names.find((n) => n !== project.name && n.toLowerCase() === project.name.toLowerCase());
-  return humanizeProjectName(alias || project.name || project.displayName);
+  return alias || project.name || project.displayName;
 }
 
 /**
- * The Mac CLI's naming for a project with no persistent session name: the
- * project identifier as words ("jobs-matthias" -> "Jobs Matthias"). Hyphens,
- * underscores and dots are word breaks; leading numeric prefixes ("09") stay
- * lower because they read as numbering, not capitalisation.
+ * The persistent name a human gave a session in this directory, if any.
+ *
+ * `session-names.json` keys by session id and `session-names-projects.json`
+ * records the cwd each rename happened in. A stale pairing (a dead session) is
+ * harmless here: it is evidence of what humans have called this directory, not
+ * a live binding. Reads are best-effort — an unreadable store falls back to the
+ * registry label rather than failing the launch.
  */
-export function humanizeProjectName(name: string): string {
-  return name
-    .split(/[-_.\s]+/)
-    .filter(Boolean)
-    .map((w) => (/^\d+$/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)))
-    .join(" ");
+function persistentNameForDir(dir: string): string | null {
+  try {
+    const names = getAllPersistentSessionNames();
+    const projects = getSessionProjects();
+    for (const [id, name] of Object.entries(names)) {
+      if (name && projects[id] === dir) return name;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /**
