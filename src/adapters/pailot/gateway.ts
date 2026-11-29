@@ -68,6 +68,7 @@ import { cachePushAudio, isPushAudioEnabled, getPushAudioPort } from "./push-aud
 import { readAttachment, withNote, type AttachmentRef, getAfter as mqGetAfter, getLatestSeq as mqGetLatestSeq, enqueue as mqEnqueue, isContentType as mqIsContentType } from "./message-queue.js";
 import { addTrace } from "../../daemon/trace-log.js";
 import { getAllPersistentSessionNames, getPersistentSessionName, lookupPersistentName, setPersistentSessionName } from "../../core/persistence.js";
+import { claimItermSessionName } from "../../daemon/session-naming.js";
 import { discoverLiveSessions, isClaudeRelated, listedLiveIds, resumableSessionsForDir } from "../../core/session-discovery.js";
 import { resolveLaunchDir } from "../../core/launch-dir.js";
 
@@ -1981,8 +1982,10 @@ export async function handleMqttCommand(command: string, args: Record<string, un
             }
             // A launch may not steal a live session's name: a refused claim
             // leaves the binding where it is and says so — the new tab still
-            // runs, it just does not own the name.
-            if (!(await setPersistentSessionName(itermSessionId, projectDisplay)).ok) {
+            // runs, it just does not own the name. Keyed through the shared
+            // naming path so an explicit operator name also lands in the
+            // durable per-directory store.
+            if (!(await claimItermSessionName(itermSessionId, projectDisplay)).ok) {
               mqttPublishControl({ type: "error", message: `Name "${projectDisplay}" is held by another live session — launched, but not renamed.` });
             }
             mqttPublishControl({ type: "session_switched", name: projectDisplay, sessionId: itermSessionId });

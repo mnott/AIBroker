@@ -16,7 +16,7 @@ import { startLagMonitor } from "../core/event-loop-lag.js";
 import { extForMime } from "../core/mime.js";
 import { discoverLiveSessions, isClaudeRelated } from "../core/session-discovery.js";
 import { loadEnvFile } from "../core/env.js";
-import { setAppDir } from "../core/persistence.js";
+import { setAppDir, seedDirNamesFromLegacy } from "../core/persistence.js";
 import { IpcServer } from "../ipc/server.js";
 import { AdapterRegistry } from "./adapter-registry.js";
 import { registerCoreHandlers } from "./core-handlers.js";
@@ -156,6 +156,10 @@ export async function startDaemon(options?: {
   // Restore persisted state
   loadSessionRegistry();
   loadVoiceConfig();
+  // Recover the durable per-directory names from the legacy id-keyed stores and
+  // their backups, once — so a folder keeps its human name after its last
+  // session dies (2026-11-29: "Jobs Matthias" became "09 - Job Search").
+  seedDirNamesFromLegacy();
 
   // Adapter registry
   const adapterRegistry = new AdapterRegistry();
