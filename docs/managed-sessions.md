@@ -104,7 +104,11 @@ is on the line is resolved by `clearInputResolving`, in this order:
 1. Ctrl-U, read back, up to 3 times (`CLEAR_VERIFY_ATTEMPTS`), 300 ms between
    reads (`CLEAR_VERIFY_READ_MS`).
 2. The stronger clear (End + Ctrl-U, plus Esc Esc when the session is idle),
-   up to 2 times, reading back after each.
+   up to 2 times, reading back after each. If the text reads back UNCHANGED
+   after a strong clear, it is Claude Code's grey prompt suggestion on an empty
+   prompt — not editable input — and the line is treated as empty: arm types
+   over it (typing replaces a suggestion). Nothing is saved or submitted; a
+   ghost suggestion must never be sent as a prompt (CaseLeaf, 2026-11-29).
 3. If text still survives, it is saved first (log line plus a deposit in the
    session's mailbox from `aibroker-manage`), then:
    - a human's unsent draft is submitted with Enter;

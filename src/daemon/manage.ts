@@ -3542,7 +3542,7 @@ export interface ClearResolveDeps {
 }
 
 export type ClearResolution =
-  | { empty: true; how: "clean" | "ctrl-u" | "strong" | "submitted" | "deleted"; leftover?: string }
+  | { empty: true; how: "clean" | "ctrl-u" | "strong" | "submitted" | "deleted" | "suggestion"; leftover?: string }
   | { empty: false; remaining: string };
 
 /**
@@ -3556,11 +3556,33 @@ export async function clearInputResolving(d: ClearResolveDeps): Promise<ClearRes
   const delayMs = d.delayMs ?? CLEAR_VERIFY_READ_MS;
   const first = await clearLineUntilEmpty({ send: () => void d.ctrlU(), read: d.read, sleep: d.sleep, delayMs });
   if (first.cleared) return { empty: true, how: first.attempts ? "ctrl-u" : "clean" };
+
+  /**
+   * CLAUDE CODE'S PROMPT SUGGESTION IS NOT OPERATOR INPUT.
+   *
+   * CaseLeaf, 2026-11-29 03:00: "push develop" sat on the input line and every
+   * key failed to move it — Ctrl-U, End+Ctrl-U, Esc Esc, backspaces. It was not
+   * editable text at all: Claude Code shows a grey ghost suggestion on an EMPTY
+   * prompt, and no keystroke clears it. The manager read it as leftover input,
+   * refused to arm, and the goal stalled — while submitting it would have sent
+   * the suggestion as a real prompt.
+   *
+   * The test is behavioural, not cosmetic: real operator typing REACTS to an
+   * edit key (Ctrl-U kills from the cursor back), a suggestion does not. Text
+   * that survives EVERY clear unchanged — Ctrl-U x3, strong x2, and the final
+   * backspaces — is therefore classified here as suggestion-only and treated as
+   * an empty line: arm() types over it, which replaces the suggestion in
+   * Claude Code. Nothing is saved, nothing is submitted: submitting a ghost
+   * prompt is exactly what must never happen. Text that moves at any point
+   * keeps its normal resolution (saved + submitted / deleted).
+   */
   let left = first.remaining;
   for (let i = 0; i < 2 && left; i++) {
     await d.strongClear();
     await d.sleep(delayMs);
-    left = await d.read();
+    const after = await d.read();
+    if (!after) return { empty: true, how: "strong" };
+    left = after;
   }
   if (!left) return { empty: true, how: "strong" };
   const leftover = left;
@@ -3577,7 +3599,13 @@ export async function clearInputResolving(d: ClearResolveDeps): Promise<ClearRes
   await d.sleep(delayMs);
   left = await d.read();
   if (!left) return { empty: true, how: "deleted", leftover };
+  // Survived Ctrl-U x3, strong x2 and the backspaces without changing at all:
+  // no edit key moves it, so it is not editable input — Claude Code's grey
+  // prompt suggestion on an empty prompt. Treat the line as empty; arm() types
+  // over it (typing replaces a suggestion). Never saved, never submitted.
+  if (left === leftover) return { empty: true, how: "suggestion", leftover };
   return { empty: false, remaining: left };
+
 }
 
 /** Per session: the leftover last alerted about, and the retry back-off. */
@@ -3675,7 +3703,13 @@ async function resolveInputLine(m: ManagedSession, idle: boolean): Promise<Clear
     },
   });
   if (res.empty && res.leftover !== undefined) {
-    note(m, res.how === "submitted" ? `leftover submitted: "${res.leftover.slice(0, 60)}" (${res.leftover.length} chars, the operator's own draft)` : `leftover deleted, saved to mailbox: "${res.leftover.slice(0, 60)}" (${res.leftover.length} chars)`);
+    if (res.how === "suggestion") {
+      note(m, `input line held only Claude Code's prompt suggestion ("${res.leftover.slice(0, 60)}") — treated as empty, typing replaces it`);
+    } else if (res.how === "submitted") {
+      note(m, `leftover submitted: "${res.leftover.slice(0, 60)}" (${res.leftover.length} chars, the operator's own draft)`);
+    } else {
+      note(m, `leftover deleted, saved to mailbox: "${res.leftover.slice(0, 60)}" (${res.leftover.length} chars)`);
+    }
   }
   return res;
 }
