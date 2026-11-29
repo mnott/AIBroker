@@ -17,6 +17,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { log } from "../core/log.js";
 import { loadJson, saveJson } from "../core/json-store.js";
+import { getAllPersistentSessionNames, getSessionProjects } from "../core/persistence.js";
 import { createClaudeSession } from "../adapters/iterm/sessions.js";
 
 const execFileAsync = promisify(execFile);
@@ -406,9 +407,41 @@ export function sessionLabel(
   env: Record<string, string> = {},
 ): string {
   if (env.PAI_SESSION_NAME) return env.PAI_SESSION_NAME;
+  // A human has already named a session in this directory — "Jobs Matthias"
+  // for the folder "09 - Job Search". That name is what `pai <name>` resolves
+  // against and what the operator expects the new tab to answer to, so it wins
+  // over anything the registry derived (a folder basename like "09 - Job
+  // Search", or a short alias like "broker" for AIBroker). The store pairs
+  // names with the cwd each was renamed in, so matching is by directory.
+  if (project.rootPath) {
+    const named = persistentNameForDir(project.rootPath);
+    if (named) return named;
+  }
   if (project.displayName && project.displayName !== project.slug) return project.displayName;
   const alias = project.names.find((n) => n !== project.name && n.toLowerCase() === project.name.toLowerCase());
   return alias || project.name || project.displayName;
+}
+
+/**
+ * The persistent name a human gave a session in this directory, if any.
+ *
+ * `session-names.json` keys by session id and `session-names-projects.json`
+ * records the cwd each rename happened in. A stale pairing (a dead session) is
+ * harmless here: it is evidence of what humans have called this directory, not
+ * a live binding. Reads are best-effort — an unreadable store falls back to the
+ * registry label rather than failing the launch.
+ */
+function persistentNameForDir(dir: string): string | null {
+  try {
+    const names = getAllPersistentSessionNames();
+    const projects = getSessionProjects();
+    for (const [id, name] of Object.entries(names)) {
+      if (name && projects[id] === dir) return name;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /**
