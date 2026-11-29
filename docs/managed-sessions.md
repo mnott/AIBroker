@@ -104,14 +104,16 @@ is on the line is resolved by `clearInputResolving`, in this order:
 1. Ctrl-U, read back, up to 3 times (`CLEAR_VERIFY_ATTEMPTS`), 300 ms between
    reads (`CLEAR_VERIFY_READ_MS`).
 2. The stronger clear (End + Ctrl-U, plus Esc Esc when the session is idle),
-   up to 2 times, reading back after each.
-3. If text still survives, it is saved first (log line plus a deposit in the
-   session's mailbox from `aibroker-manage`), then:
-   - a human's unsent draft is submitted with Enter;
-   - machine-typed text is deleted with backspaces. `looksMachineTyped` means
-     the text starts with `/goal`, `[Session:`, `[Telex`, `[Whazaa`, `[PAILot`,
-     `[Mailbox` or `→ mailbox`.
-   If the line is still not empty after that, the arm gives up on this tick.
+   up to 2 times, reading back after each. If the text reads back UNCHANGED
+   after a strong clear, it is Claude Code's grey prompt suggestion on an empty
+   prompt — not editable input — and the line is treated as empty: arm types
+   over it (typing replaces a suggestion). Nothing is saved or submitted; a
+   ghost suggestion must never be sent as a prompt (CaseLeaf, 2026-11-29).
+3. If the text changed but still survives, it is real input: it is saved first
+   (log line plus a deposit in the session's mailbox from `aibroker-manage`)
+   and deleted with backspaces. Enter is never sent to clear a line: that
+   would submit the text as a prompt. If the line is still not empty after
+   that, the arm gives up on this tick.
 
 A failed resolution is not retried every tick. Back-off between failed
 attempts per session (`LEFTOVER_BACKOFF_MS`): 20 s, 60 s, 5 min, then 15 min

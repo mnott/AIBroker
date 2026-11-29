@@ -3535,14 +3535,13 @@ export interface ClearResolveDeps {
   /** End + Ctrl-U (+ Esc Esc when the session is idle). */
   strongClear: () => void | Promise<unknown>;
   backspaces: (n: number) => void | Promise<unknown>;
-  enter: () => void | Promise<unknown>;
   /** Persist leftover text before it is submitted or deleted. */
-  save: (text: string, how: "submitted" | "deleted") => void;
+  save: (text: string, how: "deleted") => void;
   delayMs?: number;
 }
 
 export type ClearResolution =
-  | { empty: true; how: "clean" | "ctrl-u" | "strong" | "submitted" | "deleted"; leftover?: string }
+  | { empty: true; how: "clean" | "ctrl-u" | "strong" | "submitted" | "deleted" | "suggestion"; leftover?: string }
   | { empty: false; remaining: string };
 
 /**
@@ -3556,24 +3555,44 @@ export async function clearInputResolving(d: ClearResolveDeps): Promise<ClearRes
   const delayMs = d.delayMs ?? CLEAR_VERIFY_READ_MS;
   const first = await clearLineUntilEmpty({ send: () => void d.ctrlU(), read: d.read, sleep: d.sleep, delayMs });
   if (first.cleared) return { empty: true, how: first.attempts ? "ctrl-u" : "clean" };
-  let left = first.remaining;
+
+  /**
+   * CLAUDE CODE'S PROMPT SUGGESTION IS NOT OPERATOR INPUT.
+   *
+   * CaseLeaf, 2026-11-29 03:00: "push develop" sat on the input line and every
+   * key failed to move it — Ctrl-U, End+Ctrl-U, Esc Esc, backspaces. It was not
+   * editable text at all: Claude Code shows a grey ghost suggestion on an EMPTY
+   * prompt, and no keystroke clears it. The manager read it as leftover input,
+   * refused to arm, and the goal stalled — while submitting it would have sent
+   * the suggestion as a real prompt.
+   *
+   * The test is behavioural, not cosmetic: real operator typing REACTS to an
+   * edit key (Ctrl-U kills from the cursor back), a suggestion does not. Text
+   * that survives EVERY clear unchanged — Ctrl-U x3, strong x2, and the final
+   * backspaces — is therefore classified here as suggestion-only and treated as
+   * an empty line: arm() types over it, which replaces the suggestion in
+   * Claude Code. Nothing is saved, nothing is submitted: submitting a ghost
+   * prompt is exactly what must never happen. Text that moves at any point
+   * keeps its normal resolution (saved + submitted / deleted).
+   */
+  const initial = first.remaining;
+  let left = initial;
   for (let i = 0; i < 2 && left; i++) {
     await d.strongClear();
     await d.sleep(delayMs);
     left = await d.read();
   }
   if (!left) return { empty: true, how: "strong" };
+  // Ctrl-U x3 and End+Ctrl-U / Esc Esc x2 did not change the text at all: no
+  // edit key moves it, so it is not editable input but Claude Code's grey
+  // prompt suggestion. Treat the line as empty; arm() types over it. Never
+  // saved, never submitted, no backspaces needed.
+  if (left === initial) return { empty: true, how: "suggestion", leftover: initial };
+  // The text reacted (changed) but is still there: real input. Delete it with
+  // backspaces after saving it. NEVER submit: Enter would send it as a prompt.
   const leftover = left;
-  if (!looksMachineTyped(leftover)) {
-    d.save(leftover, "submitted");
-    await d.enter();
-    await d.sleep(delayMs * 2);
-    left = await d.read();
-    if (!left) return { empty: true, how: "submitted", leftover };
-  } else {
-    d.save(leftover, "deleted");
-  }
-  await d.backspaces(Math.max(left.length, leftover.length) + 20);
+  d.save(leftover, "deleted");
+  await d.backspaces(leftover.length + 20);
   await d.sleep(delayMs);
   left = await d.read();
   if (!left) return { empty: true, how: "deleted", leftover };
@@ -3668,14 +3687,19 @@ async function resolveInputLine(m: ManagedSession, idle: boolean): Promise<Clear
     ctrlU: () => sendControlU(m.sessionId),
     strongClear: () => sendStrongClear(m.sessionId, { escape: idle }),
     backspaces: (n) => sendBackspaces(m.sessionId, n),
-    enter: () => sendEnterKey(m.sessionId),
     save: (text, how) => {
       log(`[manage:${m.name}] leftover on input line (${how}): ${JSON.stringify(text)}`);
-      depositToSessionMailbox(m.sessionId, "aibroker-manage", `Leftover input-line text ${how === "submitted" ? "submitted with Enter" : "deleted"} before arming: ${text}`);
+      depositToSessionMailbox(m.sessionId, "aibroker-manage", `Leftover input-line text ${how} before arming: ${text}`);
     },
   });
   if (res.empty && res.leftover !== undefined) {
-    note(m, res.how === "submitted" ? `leftover submitted: "${res.leftover.slice(0, 60)}" (${res.leftover.length} chars, the operator's own draft)` : `leftover deleted, saved to mailbox: "${res.leftover.slice(0, 60)}" (${res.leftover.length} chars)`);
+    if (res.how === "suggestion") {
+      note(m, `input line held only Claude Code's prompt suggestion ("${res.leftover.slice(0, 60)}") — treated as empty, typing replaces it`);
+    } else if (res.how === "submitted") {
+      note(m, `leftover submitted: "${res.leftover.slice(0, 60)}" (${res.leftover.length} chars, the operator's own draft)`);
+    } else {
+      note(m, `leftover deleted, saved to mailbox: "${res.leftover.slice(0, 60)}" (${res.leftover.length} chars)`);
+    }
   }
   return res;
 }
@@ -3743,7 +3767,7 @@ export async function arm(m: ManagedSession, reason: string): Promise<ArmResult>
     const res = await resolveInputLine(m, armIdle);
     if (!res.empty) {
       const fresh = leftoverFailed(m.sessionId, res.remaining, Date.now());
-      const msg = `an arm (${reason}) could NOT clear the input line even after Ctrl-U, End+Ctrl-U, Esc Esc, submit and backspaces: ${res.remaining.length} chars survive ("${res.remaining.slice(0, 60)}") — not typing onto it, NOT armed; retrying with back-off`;
+      const msg = `an arm (${reason}) could NOT clear the input line even after Ctrl-U, End+Ctrl-U, Esc Esc and backspaces: ${res.remaining.length} chars survive ("${res.remaining.slice(0, 60)}") — not typing onto it, NOT armed; retrying with back-off`;
       if (fresh) alert(m, msg); else note(m, msg);
       return "untyped";
     }
