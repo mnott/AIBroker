@@ -231,8 +231,15 @@ const CATCH_UP_MAX_BYTES = 4 * 1024 * 1024;
 const REPLAY_MAX_IMAGES = 10;
 const REPLAY_MAX_BYTES = 20 * 1024 * 1024;
 
-/** Captions the app treats as Navigate-screen screenshots and keeps out of the chat. */
-const SILENT_CAPTIONS = new Set(["Screenshot", "Capturing screenshot..."]);
+/**
+ * Captions the app treats as Navigate-screen screenshots and keeps out of the
+ * chat. The progress text used to be listed here too, but this set is only
+ * consulted for image captions — a stored text message named the same way was
+ * never silenced by it, which is how "Capturing screenshot..." filled every
+ * device's chat. The hub no longer sends that text at all (daemon/screenshot.ts
+ * now signals progress with an ephemeral typing indicator).
+ */
+const SILENT_CAPTIONS = new Set(["Screenshot"]);
 
 /**
  * Make a catch-up batch a phone can actually receive.

@@ -248,7 +248,12 @@ async function _handleScreenshotImpl(ctx: CommandContext): Promise<void> {
     }
   } catch { /* proceed */ }
 
-  await ctx.reply("Capturing screenshot...");
+  // Progress indicator: a transient typing signal, never a stored message.
+  // ctx.reply here used to persist "Capturing screenshot..." as chat text and
+  // APNs-push it to every device — one bubble per navigation keypress, because
+  // the Navigate view screenshots after each key. The app shows its own
+  // snackbar; typing indicators are ephemeral (never queued, never pushed).
+  ctx.typing(true);
 
   try {
     // Resolve the window
@@ -307,6 +312,7 @@ async function _handleScreenshotImpl(ctx: CommandContext): Promise<void> {
 
     // Send to originating adapter
     await ctx.replyImage(buffer, "Screenshot");
+    ctx.typing(false);
 
     log("/ss: screenshot sent");
   } catch (err) {
