@@ -28,7 +28,7 @@ try {
 
 // Channel-delivered prompts have their own reply route; a voice reminder here
 // would make the session answer the same message twice.
-if (/^\s*\[(PAILot|Whazaa|Telex)(:voice)?\]/i.test(prompt)) process.exit(0);
+if (/^\s*\[(PAILot|Whazaa|Telex)(:voice|:meeting)?\]/i.test(prompt)) process.exit(0);
 
 const r = await ipcCall("voice_config", { action: "get", session: "self" });
 if (!r?.ok || !r.result?.session?.replyInVoice) process.exit(0);

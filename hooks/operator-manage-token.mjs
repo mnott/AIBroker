@@ -30,7 +30,7 @@ function run() {
   if (prompt.includes("\n")) process.exit(0);
   // The operator's own channels are typed into the input line as "[PAILot] …";
   // strip exactly one such prefix. Any other "[" prefix is agent/machine traffic.
-  prompt = prompt.replace(/^\s*\[(?:PAILot|Whazaa|Telex)(?::voice)?\]\s*/i, "");
+  prompt = prompt.replace(/^\s*\[(?:PAILot|Whazaa|Telex)(?::(?:voice|meeting))?\]\s*/i, "");
   if (/^\s*\[/.test(prompt)) process.exit(0);
   prompt = prompt.replace(/[.!]+\s*$/, ""); // voice transcripts end with punctuation
 

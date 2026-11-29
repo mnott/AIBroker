@@ -105,18 +105,22 @@ export function findLastHumanPrompt(lines) {
   return null;
 }
 
-const PREFIX_RE = /^\s*\[(PAILot|Whazaa|Telex)(:voice)?\]/i;
+// Channel tags the hub recognises. ":meeting" turns (meeting.ts) arrive
+// pre-tagged like ":voice" and must route back to PAILot as plain text —
+// never pailot_tts, since meeting replies are text-only by contract.
+const PREFIX_RE = /^\s*\[(PAILot|Whazaa|Telex)(?::(voice|meeting))?\]/i;
 
 /**
  * Detect a channel prefix, anchored to the START of a text block. AIBroker
  * string-prepends the prefix (e.g. "[PAILot:voice] …"), so anchoring means a
  * terminal message that merely *mentions* the token cannot trigger delivery.
  * Returns { channel: 'pailot'|'whazaa'|'telex', voice: boolean } or null.
+ * ":meeting" is a text-only channel — it must never set voice:true.
  */
 export function detectChannel(blocks) {
   for (const b of blocks) {
     const m = b.match(PREFIX_RE);
-    if (m) return { channel: m[1].toLowerCase(), voice: !!m[2] };
+    if (m) return { channel: m[1].toLowerCase(), voice: m[2] === "voice" };
   }
   return null;
 }
