@@ -38,3 +38,19 @@ test("env override restricts to de,en: pt -> never fr/pl", async () => {
   assert.equal(r.lang, "en");
   assert.deepEqual(f.decoded.sort(), ["de", "en"]);
 });
+
+test("prompt reaches the decode; a forced language skips detection", async () => {
+  const prompts: Array<string | undefined> = [];
+  let detects = 0;
+  const d: Pick<SttDeps, "serverDetect" | "serverDecode"> = {
+    serverDetect: async () => { detects++; return { lang: "en", prob: 0.9 }; },
+    serverDecode: async (_u, _w, lang, prompt) => { prompts.push(prompt); return { text: `text-${lang}`, avgLogprob: -0.1 }; },
+  };
+  const a = await transcribeRestricted("u", "w", allowedLangs({}), d, { prompt: "transcription of a meeting" });
+  assert.equal(a.lang, "en");
+  assert.equal(detects, 1);
+  const b = await transcribeRestricted("u", "w", allowedLangs({}), d, { prompt: "p2", language: "de" });
+  assert.equal(b.lang, "de");
+  assert.equal(detects, 1); // no second detection pass
+  assert.deepEqual(prompts, ["transcription of a meeting", "p2"]);
+});

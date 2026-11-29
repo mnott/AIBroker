@@ -37,7 +37,12 @@ export interface SttResult {
   noSpeech?: boolean;
   /** Detected/used language (whisper-server path only). */
   lang?: string;
+  /** Probability of the detected language; null when it was forced or out-of-set. */
+  langProb?: number | null;
 }
+
+/** Optional per-call hints: Whisper initial prompt and a forced language (skips detection). */
+export interface TranscribeOpts { prompt?: string; language?: string }
 
 /** Language-ID result: top language, its probability, and the top-3 probabilities. */
 export interface DetectResult { lang: string; prob: number; probs?: DebugLangProb[] }
@@ -135,16 +140,22 @@ export function allowedLangs(env: NodeJS.ProcessEnv = process.env, home?: string
 export async function transcribeRestricted(
   url: string, wav: string, langs: string[],
   d: Pick<SttDeps, "serverDetect" | "serverDecode">,
+  opts: TranscribeOpts = {},
 ): Promise<{ text: string; lang: string; prob: number | null; detected: string; avgLogprob: number; noSpeechProb?: number; probs?: DebugLangProb[]; decodes?: DebugDecode[] }> {
+  if (opts.language && langs.includes(opts.language)) {
+    // Language locked by the caller: no detection pass.
+    const r = await d.serverDecode(url, wav, opts.language, opts.prompt);
+    return { text: r.text, lang: opts.language, prob: null, detected: opts.language, avgLogprob: r.avgLogprob, noSpeechProb: r.noSpeechProb };
+  }
   const det = await d.serverDetect(url, wav);
   if (langs.includes(det.lang)) {
-    const r = await d.serverDecode(url, wav, det.lang);
+    const r = await d.serverDecode(url, wav, det.lang, opts.prompt);
     return { text: r.text, lang: det.lang, prob: det.prob, detected: det.lang, avgLogprob: r.avgLogprob, noSpeechProb: r.noSpeechProb, probs: det.probs };
   }
   let best: { text: string; lang: string; lp: number; nsp?: number } | null = null;
   const decodes: DebugDecode[] = [];
   for (const lang of langs) {
-    const r = await d.serverDecode(url, wav, lang);
+    const r = await d.serverDecode(url, wav, lang, opts.prompt);
     decodes.push({ lang, avgLogprob: r.avgLogprob, noSpeechProb: r.noSpeechProb });
     if (!best || r.avgLogprob > best.lp) best = { text: r.text, lang, lp: r.avgLogprob, nsp: r.noSpeechProb };
   }
@@ -168,7 +179,7 @@ export interface SttDeps {
   /** Language-ID pass only (no decoding): ISO code + probability of the top language. */
   serverDetect(url: string, wavPath: string): Promise<DetectResult>;
   /** Decode with a forced language; avgLogprob is the mean segment avg_logprob. */
-  serverDecode(url: string, wavPath: string, lang: string): Promise<DecodeResult>;
+  serverDecode(url: string, wavPath: string, lang: string, prompt?: string): Promise<DecodeResult>;
   ensureServer(model: string): Promise<string | null>;
   /** Energy stats of the decoded WAV; null when unreadable. Optional (tests). */
   wavStats?(wavPath: string): WavStats | null;
@@ -251,7 +262,7 @@ export function cleanTranscript(raw: string): string {
   return raw.replace(/\[(BLANK_AUDIO|MUSIC|SILENCE)\]/gi, "").replace(/\s+/g, " ").trim();
 }
 
-export async function transcribeFile(audioPath: string, d: SttDeps = realDeps): Promise<SttResult> {
+export async function transcribeFile(audioPath: string, d: SttDeps = realDeps, opts: TranscribeOpts = {}): Promise<SttResult> {
   if (!d.exists(audioPath)) throw new SttAudioError(`audio file missing: ${audioPath}`);
   let info: AudioInfo | null = null;
   try {
@@ -296,7 +307,7 @@ export async function transcribeFile(audioPath: string, d: SttDeps = realDeps): 
         try {
           const url = await d.ensureServer(cppModel);
           if (url) {
-            const r = await transcribeRestricted(url, wav, allowedLangs(d.env, d.home), d);
+            const r = await transcribeRestricted(url, wav, allowedLangs(d.env, d.home), d, opts);
             langNote = ` lang=${r.lang} detected=${r.detected}${r.prob !== null ? ` p=${r.prob.toFixed(3)}` : " (out-of-set, best avg_logprob)"}`;
             if (r.probs?.length) langNote += ` top3=${r.probs.map((x) => `${x.code}:${x.prob.toFixed(3)}`).join(",")}`;
             // Forensics: keep the raw note and the WAV actually sent to whisper
@@ -323,7 +334,7 @@ export async function transcribeFile(audioPath: string, d: SttDeps = realDeps): 
               noSpeechInfo = { rms: stats.rms, nsp: r.noSpeechProb, lang: r.lang };
             }
             const res = finish(text, "whisper-server", modelName);
-            return noSpeechInfo ? res : { ...res, lang: r.lang };
+            return noSpeechInfo ? res : { ...res, lang: r.lang, langProb: r.prob };
           }
         } catch (err) {
           log(`[STT] whisper-server failed: ${err instanceof Error ? err.message : err}`);
@@ -475,8 +486,8 @@ async function postDetect(url: string, wavPath: string): Promise<DetectResult> {
   return pickDetectedLanguage(j);
 }
 
-async function postDecode(url: string, wavPath: string, lang: string): Promise<DecodeResult> {
-  const j = await postInference(url, wavPath, { language: lang });
+async function postDecode(url: string, wavPath: string, lang: string, prompt?: string): Promise<DecodeResult> {
+  const j = await postInference(url, wavPath, prompt ? { language: lang, prompt } : { language: lang });
   const segs = (j.segments ?? []) as Array<{ avg_logprob?: number; no_speech_prob?: number }>;
   const nsps = segs.map((x) => x.no_speech_prob).filter((x): x is number => typeof x === "number");
   const lps = segs.map((x) => x.avg_logprob).filter((x): x is number => typeof x === "number");
