@@ -65,3 +65,4 @@ Tests are governed: a test file stays only with evidence. (a) a real product bug
 | test/stt-debug.test.ts | a | 2026-11-28 PAILot voice notes detected as en while operator spoke German; pins the stt-debug forensics capture (source+wav+top3 sidecar, prune to 20) that makes the misdetection replayable |
 | test/tts-voice-select.test.ts | a | live bug 2026-11-28: pailot_tts with voice de_DE-kerstin-low spoke thorsten-medium because LANG_VOICES dropped the caller's explicit voice for non-English text; pins explicit-voice-wins-if-fits language routing |
 | test/meeting-handler.test.ts | c | pins the meeting_* wire contract (chunk/gap/stop, dedup, empty-STT drop) between the PAILot app and the hub |
+| test/manage-alert-routing.test.ts | a | Live 2026-11-29: 50 routine stall-recovery notes pushed to the wrong (active) session via routeToMobile(''). Pins: stall re-arm produces no push; operator alerts route to the managed session id; ALERT_DEDUP kept. |

@@ -1652,7 +1652,7 @@ function note(m: ManagedSession, what: string): void {
 }
 
 /**
- * Tell the operator something happened, wherever they are.
+ * Tell the operator something happened, in THEIR session's own chat.
  *
  * Goes out unconditionally, because the normal path already does the right
  * thing with an absent phone: it pushes over APNs and queues for catch-up. An
@@ -1661,10 +1661,16 @@ function note(m: ManagedSession, what: string): void {
  * for. Gating this on a live connection would mean the events worth waking
  * someone for are the ones only delivered when they were already watching.
  *
+ * It is routed to the managed session's OWN chat id, never "". Routing with an
+ * empty id drops the text into whatever session is active in the app right now
+ * (live 2026-11-29: a Capgemini stall-recovery note landed in PAI and buzzed
+ * the phone 50 times). The push title names the session so a person can tell
+ * whose manager is talking.
+ *
  * Failure is swallowed on purpose. The manager's job is keeping a session
  * working; it must not stop doing that because a notification did not go out.
  */
-function alertOperator(text: string): void {
+function alertOperator(sessionId: string, text: string): void {
   // Same text within ALERT_DEDUP_MS goes out once: a wall of identical bubbles
   // (425 in one night, 2026-11-27) must be impossible whatever the caller does.
   const now = Date.now();
@@ -1673,7 +1679,7 @@ function alertOperator(text: string): void {
   recentAlerts.set(text, now);
   if (recentAlerts.size > 200) for (const [k, t] of recentAlerts) if (now - t >= ALERT_DEDUP_MS) recentAlerts.delete(k);
   try {
-    getAibpBridge()?.routeToMobile("", text, "TEXT");
+    getAibpBridge()?.routeToMobile(sessionId, text, "TEXT");
   } catch (e) {
     log(`[manage] could not reach the phone — ${(e as Error).message}`);
   }
@@ -1690,7 +1696,9 @@ function alertOperator(text: string): void {
  */
 function reportToOperator(text: string): void {
   if (!hasPailotClients()) return;
-  alertOperator(text);
+  // A fleet-wide report belongs to no single session; "" is the app's own
+  // inbox here, which is what a periodic status summary is for.
+  alertOperator("", text);
 }
 
 /**
@@ -1720,7 +1728,7 @@ async function alertBlocked(m: ManagedSession, caption: string): Promise<void> {
       log(`[manage:${m.name}] blocked-alert screenshot failed — ${(e as Error).message}`);
     }
   }
-  alertOperator(caption);
+  alertOperator(m.sessionId, caption);
 }
 
 /**
@@ -1751,7 +1759,7 @@ function logOnly(m: ManagedSession, what: string): void {
 /** A note that is ALSO worth the operator's attention. See `logOnly`. */
 function alert(m: ManagedSession, what: string): void {
   note(m, what);
-  alertOperator(`${m.name} — ${what}`);
+  alertOperator(m.sessionId, `${m.name} — ${what}`);
 }
 
 /** How long between re-alerts about a handover episode that keeps missing. */
@@ -4410,11 +4418,13 @@ async function answerBlockingDialogs(): Promise<void> {
     const pressed = await answerDialogAsync(d);
     if (pressed) {
       log(`[dialogs] pressed "${pressed}" on ${d.process} — ${d.title}`);
-      alertOperator(`A system dialog was blocking work — pressed "${pressed}" on ${d.process}${d.title ? ` (${d.title})` : ""}.`);
+      // A system dialog belongs to no managed session; the app's own inbox is right here.
+      alertOperator("", `A system dialog was blocking work — pressed "${pressed}" on ${d.process}${d.title ? ` (${d.title})` : ""}.`);
     } else {
       // Unrecognised prompt: say so and leave it. A dialog nobody can answer
       // safely still needs somebody told, or it blocks the night in silence.
       alertOperator(
+        "",
         `A dialog from ${d.process} is on screen and I will not answer it — buttons: ${d.buttons.join(", ") || "none readable"}${d.title ? ` — "${d.title}"` : ""}.`,
       );
     }
@@ -4661,7 +4671,12 @@ async function tick(now = Date.now()): Promise<void> {
      * session having moved at all.
      */
     if (!m.paused && !m.handoverAskedAt && !m.stuckSince && now - m.lastChangeAt > STUCK_AFTER_MS) {
-      alert(
+      // ROUTINE SELF-RECOVERY: the manager arms and moves on. The operator has
+      // nothing to do, so this is a log line only — never a push (live
+      // 2026-11-29: 50 of these buzzed the phone into whatever session was
+      // open). A recovery that keeps failing ends up in the blocked alert,
+      // which IS operator-facing.
+      logOnly(
         m,
         `nothing has moved on that screen for ${minutesSince(m.lastChangeAt, now)} — arming, because a managed session is never meant to be still this long`,
       );
@@ -4887,9 +4902,11 @@ async function tick(now = Date.now()): Promise<void> {
          * unless somebody asks for it by name.
          */
         log(`[manage] ${m.name} handover written (${m.handoverAskedPath ?? "project TODO Continue section"} changed)`);
-        // The episode this session was being nagged about is over: say so once.
+        // The episode this session was being nagged about is over: close it in
+        // the log only. The operator already got the miss; a recovery that
+        // succeeded needs no further action from them.
         if (m.handoverMisses !== undefined && m.handoverMisses > 0) {
-          alert(m, `handover landed after ${m.handoverMisses} missed ask${m.handoverMisses > 1 ? "s" : ""} — the session is back on track`);
+          logOnly(m, `handover landed after ${m.handoverMisses} missed ask${m.handoverMisses > 1 ? "s" : ""} — the session is back on track`);
         }
         delete m.handoverMisses;
         delete m.handoverMissedAt;
@@ -5048,9 +5065,11 @@ async function tick(now = Date.now()): Promise<void> {
       const hookWrote = fileFingerprint(m.hookAskedPath) !== (m.hookWas ?? "");
       if (hookWrote) {
         log(`[manage] ${m.name} handover written via hook (${m.hookAskedPath} changed)`);
-        // The episode this session was being nagged about is over: say so once.
+        // The episode this session was being nagged about is over: close it in
+        // the log only. The operator already got the miss; a recovery that
+        // succeeded needs no further action from them.
         if (m.handoverMisses !== undefined && m.handoverMisses > 0) {
-          alert(m, `handover landed after ${m.handoverMisses} missed ask${m.handoverMisses > 1 ? "s" : ""} — the session is back on track`);
+          logOnly(m, `handover landed after ${m.handoverMisses} missed ask${m.handoverMisses > 1 ? "s" : ""} — the session is back on track`);
         }
         delete m.handoverMisses;
         delete m.handoverMissedAt;
