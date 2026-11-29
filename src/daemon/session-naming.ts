@@ -21,11 +21,12 @@ export interface NameClaim { ok: boolean; heldBy?: string }
  * (2026-11-29: "Jobs Matthias" vanished with its last session and the folder
  * launched as its basename). The id-keyed store is pruned; this one is not.
  */
-export async function claimItermSessionName(itermSessionId: string, name: string, cwd?: string | null): Promise<NameClaim> {
+export async function claimItermSessionName(itermSessionId: string, name: string, cwd?: string | null, humanRename = false): Promise<NameClaim> {
   const claim = await setPersistentSessionName(itermSessionId, name);
   if (!claim.ok) return claim;
   setSessionProject(itermSessionId, cwd);
-  setPersistentNameForDir(cwd, name);
+  // Only a rename records the directory name; a launch label may be a folder-basename fallback.
+  if (humanRename) setPersistentNameForDir(cwd, name);
   return claim;
 }
 

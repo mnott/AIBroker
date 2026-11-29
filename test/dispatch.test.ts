@@ -19,7 +19,7 @@ import {
   type DispatchDeps,
 } from "../src/daemon/dispatch.js";
 import { buildClaudeInvocation, findCuratedPaiProject, invalidatePaiProjectCache, sessionLabel, __setPaiProjectFetcher, type PaiProject } from "../src/daemon/pai-projects.js";
-import { setAppDir, setPersistentSessionName, setSessionProject } from "../src/core/persistence.js";
+import { setAppDir, setPersistentSessionName, setSessionProject, setPersistentNameForDir } from "../src/core/persistence.js";
 
 // The redrive freshness gate fetches the trailer's task through the real
 // token-protected path; without a token every lookup fails "no authorisation"
@@ -280,7 +280,7 @@ test("sessionLabel: a persistent session name in the directory names the tab", a
       sessionCount: 0,
       lastActive: "",
     };
-    setPersistentSessionName("sess-1", "Jobs Matthias");
+    setPersistentNameForDir(dirDerived.rootPath, "Jobs Matthias");
     setSessionProject("sess-1", dirDerived.rootPath);
     assert.equal(sessionLabel(dirDerived), "Jobs Matthias");
 

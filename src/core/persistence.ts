@@ -272,7 +272,7 @@ export function seedDirNamesFromLegacy(): void {
   if (Object.keys(dirStore.load()).length > 0) return; // already seeded — never re-seed
   const merged: DirNamesStore = {};
   const add = (dir: string | undefined, name: string | undefined) => {
-    if (dir && name) merged[dir] = name;
+    if (dir && name && !(dir in merged)) merged[dir] = name;
   };
 
   // Current id-keyed stores: the live pairing of name and rename cwd.
@@ -312,9 +312,6 @@ export function seedDirNamesFromLegacy(): void {
     log(`session-dir-names: seeded ${Object.keys(merged).length} directory name(s) from legacy stores`);
   }
 }
-
-/**
- * Drop names whose session no longer exists.
 
 /**
  * What a claim on an already-held name found, so the caller can report it.
