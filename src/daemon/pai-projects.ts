@@ -17,7 +17,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { log } from "../core/log.js";
 import { loadJson, saveJson } from "../core/json-store.js";
-import { getAllPersistentSessionNames, getSessionProjects } from "../core/persistence.js";
+import { getPersistentNameForDir } from "../core/persistence.js";
 import { createClaudeSession } from "../adapters/iterm/sessions.js";
 
 const execFileAsync = promisify(execFile);
@@ -425,20 +425,19 @@ export function sessionLabel(
 /**
  * The persistent name a human gave a session in this directory, if any.
  *
- * `session-names.json` keys by session id and `session-names-projects.json`
- * records the cwd each rename happened in. A stale pairing (a dead session) is
- * harmless here: it is evidence of what humans have called this directory, not
- * a live binding. Reads are best-effort — an unreadable store falls back to the
+ * Read from `session-dir-names.json` (cwd → last human-given name), which is
+ * seeded once from the legacy id-keyed stores and their backups and never
+ * pruned. The old lookup joined `session-names.json` (id → name) with
+ * `session-names-projects.json` (id → cwd); that died with the sessions: when
+ * the last "Jobs Matthias" session ended its id was pruned, the folder fell
+ * back to its basename, and a launch typed the fallback back into the store as
+ * if it were a chosen name. Keying by directory decouples the name from any
+ * session's life. Reads are best-effort — an unreadable store falls back to the
  * registry label rather than failing the launch.
  */
 function persistentNameForDir(dir: string): string | null {
   try {
-    const names = getAllPersistentSessionNames();
-    const projects = getSessionProjects();
-    for (const [id, name] of Object.entries(names)) {
-      if (name && projects[id] === dir) return name;
-    }
-    return null;
+    return getPersistentNameForDir(dir) ?? null;
   } catch {
     return null;
   }
