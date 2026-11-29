@@ -82,7 +82,7 @@ test("chunk → STT stub → routed message + reply + transcript append", async 
   assert.deepEqual(deps.captured.replies, [{ sessionId: "s1", text: "[Meeting 09:00:07] hello world.", meetingId: "m1" }]);
 
   const path = h.transcriptPath("m1");
-  assert.match(readFileSync(path, "utf8"), /\[09:00:05 \+00:05\] hello world\n$/);
+  assert.match(readFileSync(path, "utf8"), /\[09:00:05 \+00:05\] hello world\.\n\[09:00:07 \+00:07\] hello world\.\n$/);
 });
 
 test("chunk audio is stored under meetings/<id>/<seq>.wav", async () => {
