@@ -149,14 +149,12 @@ export function formatOffset(ms: number): string {
 export function wavDurationSeconds(buf: Buffer): number {
   if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") return 0;
   let off = 12;
-  let rate = 0;
   let bytesPerSec = 0;
   while (off + 8 <= buf.length) {
     const id = buf.toString("ascii", off, off + 4);
     const size = buf.readUInt32LE(off + 4);
-    if (id === "fmt") {
-      rate = buf.readUInt32LE(off + 16);
-      bytesPerSec = buf.readUInt32LE(off + 20);
+    if (id === "fmt ") {
+      bytesPerSec = buf.readUInt32LE(off + 16);
     } else if (id === "data") {
       return bytesPerSec > 0 ? Math.min(size, buf.length - off - 8) / bytesPerSec : 0;
     }

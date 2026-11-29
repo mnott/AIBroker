@@ -95,8 +95,8 @@ test("stop assembles in seq order and names both paths", async () => {
   const h = new MeetingHandler(deps);
   await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
   // Out-of-order arrival: seq 2 before seq 1.
-  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: T0 + 2_000, audioBase64: AUDIO, sessionId: "s1" });
-  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0 + 1_000, audioBase64: AUDIO, sessionId: "s1" });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: T0 + 1_000, durationMs: 1_000, audioBase64: AUDIO, sessionId: "s1" });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0, durationMs: 1_000, audioBase64: AUDIO, sessionId: "s1" });
   const line = await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 2 });
 
   assert.equal(deps.captured.assembled.length, 1);
