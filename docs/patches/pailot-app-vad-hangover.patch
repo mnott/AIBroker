@@ -1,0 +1,58 @@
+diff -ru a/ios/MeetingTests/main.swift b/ios/MeetingTests/main.swift
+--- a/ios/MeetingTests/main.swift	2026-11-29 04:10:43.582875181 +0100
++++ b/ios/MeetingTests/main.swift	2026-11-29 04:10:43.594318748 +0100
+@@ -36,7 +36,7 @@
+ var turns: [MeetingVAD.Region] = []
+ turns += emitter2.feed(silence(seconds: 1))
+ turns += emitter2.feed(tone(seconds: 1))
+-turns += emitter2.feed(silence(seconds: 1))
++turns += emitter2.feed(silence(seconds: 1.5))
+ check(turns.count == 1, "silence-speech-silence emits exactly one turn")
+ if let t = turns.first {
+     // Tone runs [16000, 32000); padded 150 ms (2400) each side.
+@@ -49,7 +49,7 @@
+ var turns3: [MeetingVAD.Region] = []
+ turns3 += emitter3.feed(silence(seconds: 1))
+ turns3 += emitter3.feed(tone(seconds: 0.1))
+-turns3 += emitter3.feed(silence(seconds: 1))
++turns3 += emitter3.feed(silence(seconds: 1.5))
+ check(turns3.isEmpty, "blip shorter than min utterance produces no turn")
+ 
+ // 4. Continuous speech beyond max turn length (25 s) -> split into pieces <= cap. The VAD closes a
+@@ -85,17 +85,18 @@
+ // 6. Two bursts separated by enough silence -> two turns; gap under hangover -> one turn.
+ let emitter6 = MeetingTurnEmitter()
+ var turns6: [MeetingVAD.Region] = []
+-turns6 += emitter6.feed(silence(seconds: 0.5) + tone(seconds: 0.4) + silence(seconds: 1.0) + tone(seconds: 0.4) + silence(seconds: 0.5))
++turns6 += emitter6.feed(silence(seconds: 0.5) + tone(seconds: 0.4) + silence(seconds: 2.0) + tone(seconds: 0.4) + silence(seconds: 1.5))
+ check(turns6.count == 2, "two bursts with enough gap produce two turns")
+ 
+ let emitter7 = MeetingTurnEmitter()
+ var turns7: [MeetingVAD.Region] = []
+-turns7 += emitter7.feed(silence(seconds: 0.5) + tone(seconds: 0.4) + silence(seconds: 0.3) + tone(seconds: 0.4) + silence(seconds: 1))
+-check(turns7.count == 1, "gap shorter than hangover stays one turn")
++turns7 += emitter7.feed(silence(seconds: 0.5) + tone(seconds: 0.4) + silence(seconds: 1.0) + tone(seconds: 0.4) + silence(seconds: 1.5))
++check(turns7.count == 1, "1.0 s breath (< 1.3 s hangover) stays one turn")
++check(MeetingVAD.hangoverFrames == Int(1.3 / 0.02), "hangover is 1.3 s")
+ 
+ // 7. samples(for:) returns audio of the right length for an emitted turn.
+ let emitter8 = MeetingTurnEmitter()
+-let t8 = emitter8.feed(silence(seconds: 1) + tone(seconds: 1) + silence(seconds: 1)).first!
++let t8 = emitter8.feed(silence(seconds: 1) + tone(seconds: 1) + silence(seconds: 1.5)).first!
+ let audio = emitter8.samples(for: t8)
+ check(audio.count == t8.end - t8.start, "samples(for:) length matches region span")
+ 
+diff -ru a/ios/Runner/Meeting/MeetingVAD.swift b/ios/Runner/Meeting/MeetingVAD.swift
+--- a/ios/Runner/Meeting/MeetingVAD.swift	2026-11-29 04:10:43.577978467 +0100
++++ b/ios/Runner/Meeting/MeetingVAD.swift	2026-11-29 04:10:43.588711945 +0100
+@@ -45,7 +45,9 @@
+     /// MeetingVoiceActivityDetector.swift:50 — 20 ms frames
+     static let frameSamples = Int(0.02 * sampleRate)
+     /// MeetingVoiceActivityDetector.swift:51 — 500 ms of trailing silence closes a region
+-    static let hangoverFrames = Int(0.5 / 0.02)
++    /// End-of-turn silence (s). Was 0.5 s, which cut continuous speech on short breaths.
++    static let endOfTurnSilenceSeconds: Double = 1.3
++    static let hangoverFrames = Int(endOfTurnSilenceSeconds / 0.02)
+     /// MeetingVoiceActivityDetector.swift:52 — minimum utterance 300 ms
+     static let minUtteranceSamples = Int(0.3 * sampleRate)
+     /// MeetingVoiceActivityDetector.swift:53 — 150 ms of real audio kept each side
