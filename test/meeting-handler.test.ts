@@ -36,7 +36,7 @@ function makeDeps(
     },
     routeToSession: async (sessionId, text) => { captured.routed.push(`${sessionId}|${text}`); },
     replyToApp: async (sessionId, text, meetingId) => { captured.replies.push({ sessionId, text, meetingId }); },
-    now: () => T0,
+    now: () => nowMs,
     writeFile: async (path, data) => { mkdirSync(join(path, ".."), { recursive: true }); appendFileSync(path, data); },
     assembleAudio: async (files, outPath) => {
       captured.assembled.push({ files, outPath });
@@ -56,6 +56,25 @@ function rmSyncSafe(p: string): void {
 
 const AUDIO = Buffer.from("fake-wav").toString("base64");
 
+/** Real 16 kHz WAV (0.1 s) whose samples all equal `id` — the mock STT maps merged audio back to chunks. */
+const audioOf = (id: number) => pcmWav(new Int16Array(1600).fill(id)).toString("base64");
+
+/** STT mock: text of a (possibly concatenated) WAV = pieces[id-1] of each distinct chunk id in it, joined. */
+function piecesStt(pieces: string[] | ((id: number) => string), calls?: Buffer[]): (wav: Buffer) => string {
+  return (wav) => {
+    calls?.push(wav);
+    const ids: number[] = [];
+    for (let o = 44; o + 2 <= wav.length; o += 3200) {
+      const v = wav.readInt16LE(o);
+      if (ids[ids.length - 1] !== v) ids.push(v);
+    }
+    return ids.map((i) => (typeof pieces === "function" ? pieces(i) : pieces[i - 1])).join(" ");
+  };
+}
+
+/** Mutable clock: tests drive the merge flush timers through this. */
+let nowMs = T0;
+
 test("meeting_start registers the meeting", async () => {
   const deps = makeDeps("hello");
   const h = new MeetingHandler(deps);
@@ -64,19 +83,25 @@ test("meeting_start registers the meeting", async () => {
 });
 
 test("chunk → STT stub → routed message + reply + transcript append", async () => {
-  const deps = makeDeps("hello world");
+  const deps = makeDeps("hello world.");
   const h = new MeetingHandler(deps);
   await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
   const line = await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0 + 5_000, audioBase64: AUDIO, sessionId: "s1" });
 
-  assert.match(line!, /routed "hello world"/);
-  // Per-turn routing: exactly one agent message, prefixed.
-  assert.deepEqual(deps.captured.routed, ["s1|[PAILot:meeting] hello world"]);
+  assert.match(line!, /buffered "hello world\."/);
+  // Merged routing: nothing sent until the idle gap passes (sentence-complete fragment).
+  assert.equal(deps.captured.routed.length, 0);
+  nowMs = T0 + 5_000 + 2_500;
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: nowMs, audioBase64: AUDIO, sessionId: "s1" });
+  assert.deepEqual(deps.captured.routed, ["s1|[PAILot:meeting] hello world."]);
   // Text reply flagged with meetingId (flag enforcement is hub-side in gateway).
-  assert.deepEqual(deps.captured.replies, [{ sessionId: "s1", text: "[Meeting 09:00:05] hello world", meetingId: "m1" }]);
+  assert.deepEqual(deps.captured.replies, [{ sessionId: "s1", text: "[Meeting 09:00:07] hello world.", meetingId: "m1" }]);
 
   const path = h.transcriptPath("m1");
-  assert.match(readFileSync(path, "utf8"), /\[09:00:05 \+00:05\] hello world\n$/);
+  // Group 1 flushed (its line written); group 2 is still buffered until stop.
+  assert.match(readFileSync(path, "utf8"), /^\[09:00:05 \+00:05\] hello world\.\n$/);
+  await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 2 });
+  assert.match(readFileSync(path, "utf8"), /\[09:00:05 \+00:05\] hello world\.\n\[09:00:07 \+00:07\] hello world\.\n$/);
 });
 
 test("chunk audio is stored under meetings/<id>/<seq>.wav", async () => {
@@ -132,7 +157,7 @@ test("disk guard: low free space skips storing but keeps routing", async () => {
   await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
   const line = await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0 + 1_000, audioBase64: AUDIO, sessionId: "s1" });
 
-  assert.match(line!, /routed "hello"/); // transcription unaffected
+  assert.match(line!, /buffered "hello"/); // transcription unaffected
   assert.ok(!existsSync(h.audioDir("m1")));
   await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 1 });
   assert.equal(deps.captured.assembled.length, 0); // nothing to assemble
@@ -164,12 +189,13 @@ test("duplicate (meetingId,seq) is ignored — no second route/reply", async () 
   const h = new MeetingHandler(deps);
   await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
   const first = await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: T0 + 1_000, audioBase64: AUDIO, sessionId: "s1" });
+  nowMs = T0 + 3_500; // idle gap passes so the buffered turn routes
   const second = await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: T0 + 1_000, audioBase64: AUDIO, sessionId: "s1" });
 
-  assert.match(first!, /routed/);
+  assert.match(first!, /buffered/);
   assert.match(second!, /duplicate — ignored/);
-  assert.equal(deps.captured.routed.length, 1);
-  assert.equal(deps.captured.replies.length, 1);
+  assert.equal(deps.captured.routed.length, 0);
+  assert.equal(deps.captured.replies.length, 0);
 });
 
 test("empty STT is dropped — nothing routed, replied, or appended", async () => {
@@ -191,13 +217,16 @@ test("stop routes the ended message with the transcript path", async () => {
   const line = await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 1 });
 
   assert.match(line!, /stopped .*→ .*meetings\/m1\.md \+ .*meetings\/m1\.m4a/);
-  const ended = deps.captured.routed.at(-1)!;
-  assert.equal(ended, `s1|[PAILot:meeting] ended, transcript: ${h.transcriptPath("m1")}, recording: ${h.recordingPath("m1")}`);
+  // Stop flushes the open buffer first, then the ended message.
+  assert.deepEqual(deps.captured.routed, [
+    "s1|[PAILot:meeting] hello",
+    `s1|[PAILot:meeting] ended, transcript: ${h.transcriptPath("m1")}, recording: ${h.recordingPath("m1")}`,
+  ]);
   assert.equal(deps.captured.replies.at(-1)!.text, `[Meeting ended] transcript: ${h.transcriptPath("m1")}, recording: ${h.recordingPath("m1")}`);
 
   // Dedup set is purged: a reused id starts clean.
   const after = await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0 + 3_000, audioBase64: AUDIO, sessionId: "s1" });
-  assert.match(after!, /routed/);
+  assert.match(after!, /buffered/);
 });
 
 test("missing fields are dropped with a reason", async () => {
@@ -215,6 +244,7 @@ test("delivered text carries [PAILot:meeting] exactly once (no double prefix)", 
   const h = new MeetingHandler(deps);
   await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
   await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0 + 1_000, audioBase64: AUDIO, sessionId: "s1" });
+  await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 1 }); // flush the merge buffer
   const delivered = deps.captured.routed[0].split("|")[1];
   assert.equal(delivered.startsWith("[PAILot:meeting] "), true);
   assert.equal(delivered.match(/\[PAILot/g)?.length, 1);
@@ -246,8 +276,9 @@ test("a real \"Amen.\" on a long chunk survives", async () => {
   const h = new MeetingHandler(deps);
   await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
   const line = await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 7, startedAt: T0 + 2_000, durationMs: 5_000, audioBase64: AUDIO, sessionId: "s1" });
-  assert.match(line!, /routed/);
-  assert.equal(deps.captured.routed.length, 1);
+  assert.match(line!, /buffered "Amen\."/);
+  await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 7 }); // flush
+  assert.equal(deps.captured.routed[0], "s1|[PAILot:meeting] Amen.");
 });
 
 test("isMeetingMessage gates the four wire types only", () => {
@@ -265,17 +296,162 @@ test("formatTime renders local HH:MM:SS", () => {
 });
 
 test("contiguous chunks get no silence; offsets track the recording", async () => {
-  const deps = makeDeps("hi");
+  const deps = makeDeps(piecesStt(["hi", "ho"]));
   const h = new MeetingHandler(deps);
   await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
-  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0, durationMs: 12_000, audioBase64: AUDIO, sessionId: "s1" });
-  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: T0 + 12_000, durationMs: 12_000, audioBase64: AUDIO, sessionId: "s1" });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0, durationMs: 12_000, audioBase64: audioOf(1), sessionId: "s1" });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: T0 + 12_000, durationMs: 12_000, audioBase64: audioOf(2), sessionId: "s1" });
   await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 2 });
 
   assert.deepEqual(deps.captured.assembled[0].files.map((f) => f.split("/").pop()), ["1.wav", "2.wav"]);
-  assert.match(readFileSync(h.transcriptPath("m1"), "utf8"), /\[09:00:00 \+00:00\] hi\n\[09:00:12 \+00:12\] hi\n$/);
+  assert.match(readFileSync(h.transcriptPath("m1"), "utf8"), /\[09:00:00 \+00:00\] hi\n\[09:00:12 \+00:12\] ho\n$/);
 });
 
 test("pcmWav header round-trips through wavDurationSeconds", () => {
   assert.equal(wavDurationSeconds(pcmWav(new Int16Array(32_000))), 2);
+});
+
+test("three fragments within 2 s without final punctuation -> one routed message", async () => {
+  const frags = ["we can", "like on the watch", "do it.", "next"];
+  const deps = makeDeps(piecesStt(frags));
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+
+  for (let i = 1; i <= 3; i++) {
+    nowMs = T0 + i * 1_500; // 1.5 s apart, total span < idle gap
+    await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: i, startedAt: nowMs, audioBase64: audioOf(i), sessionId: "s1" });
+  }
+  assert.equal(deps.captured.routed.length, 0);
+
+  // Idle gap after the last fragment routes the merged text as one message.
+  nowMs = T0 + 3 * 1_500 + 2_500;
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 4, startedAt: nowMs, audioBase64: audioOf(4), sessionId: "s1" });
+  assert.equal(deps.captured.routed.length, 1);
+  assert.equal(deps.captured.routed[0], "s1|[PAILot:meeting] we can like on the watch do it.");
+});
+
+test("sentence end + 2.5 s gap -> two messages", async () => {
+  const texts = ["first sentence.", "second sentence.", "third."];
+  const deps = makeDeps(piecesStt(texts));
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+
+  nowMs = T0 + 1_000;
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: nowMs, audioBase64: audioOf(1), sessionId: "s1" });
+  assert.equal(deps.captured.routed.length, 0); // sentence ends but gap not yet reached
+
+  nowMs = T0 + 3_500; // 2.5 s idle after the last turn -> flush #1
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 2, startedAt: nowMs, audioBase64: audioOf(2), sessionId: "s1" });
+  assert.equal(deps.captured.routed.length, 1);
+  assert.equal(deps.captured.routed[0], "s1|[PAILot:meeting] first sentence.");
+
+  nowMs = T0 + 6_000; // another 2.5 s idle -> flush #2
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 3, startedAt: nowMs, audioBase64: audioOf(3), sessionId: "s1" });
+  assert.equal(deps.captured.routed.length, 2);
+  assert.equal(deps.captured.routed[1], "s1|[PAILot:meeting] second sentence.");
+});
+
+test("stop flushes the open buffer before the ended message", async () => {
+  const deps = makeDeps("incomplete utterance");
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: 1, startedAt: T0 + 1_000, audioBase64: AUDIO, sessionId: "s1" });
+  assert.equal(deps.captured.routed.length, 0);
+
+  await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 1 });
+  assert.deepEqual(deps.captured.routed, [
+    "s1|[PAILot:meeting] incomplete utterance",
+    `s1|[PAILot:meeting] ended, transcript: ${h.transcriptPath("m1")}, recording: ${h.recordingPath("m1")}`,
+  ]);
+});
+
+test("hard caps force a route without sentence end", async () => {
+  const deps = makeDeps(piecesStt(() => "word"));
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+
+  // Time cap: 20 s since the first buffered turn, fragments 1.5 s apart (never idle).
+  for (let i = 1; i <= 15; i++) {
+    nowMs = T0 + i * 1_500;
+    await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: i, startedAt: nowMs, audioBase64: audioOf(i), sessionId: "s1" });
+  }
+  assert.equal(deps.captured.routed.length, 1); // forced at the 20 s mark
+
+  // Char cap: a buffer reaching >= 400 chars routes immediately.
+  const longDeps = makeDeps(piecesStt(() => "x".repeat(250)));
+  const h2 = new MeetingHandler(longDeps);
+  await h2.handle({ type: "meeting_start", meetingId: "m2", sessionId: "s1", startedAt: T0 });
+  await h2.handle({ type: "meeting_chunk", meetingId: "m2", seq: 1, startedAt: T0 + 500, audioBase64: audioOf(1), sessionId: "s1" });
+  assert.equal(longDeps.captured.routed.length, 0);
+  await h2.handle({ type: "meeting_chunk", meetingId: "m2", seq: 2, startedAt: T0 + 1_000, audioBase64: audioOf(2), sessionId: "s1" });
+  assert.equal(longDeps.captured.routed.length, 1); // 501 chars >= cap
+});
+
+test("transcript keeps per-turn lines even when routing is merged", async () => {
+  const deps = makeDeps(piecesStt(() => "fragment"));
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  for (let i = 1; i <= 3; i++) {
+    nowMs = T0 + i * 1_500;
+    await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: i, startedAt: nowMs, durationMs: 1_500, audioBase64: audioOf(i), sessionId: "s1" });
+  }
+  await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 3 });
+  const body = readFileSync(h.transcriptPath("m1"), "utf8");
+  assert.equal(body.split("\n").filter(Boolean).length, 3);
+  assert.match(body, /\[09:00:01 \+00:01\] fragment\n/);
+  assert.match(body, /\[09:00:04 \+00:04\] fragment\n/);
+});
+
+test("one STT call per sentence group, on the concatenated audio", async () => {
+  const calls: Buffer[] = [];
+  const deps = makeDeps(piecesStt(["AI, we can", "like on the watch", "do it."], calls));
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  for (let i = 1; i <= 3; i++) {
+    nowMs = T0 + i * 1_000;
+    await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: i, startedAt: nowMs, audioBase64: audioOf(i), sessionId: "s1" });
+  }
+  // The group audio grows turn by turn: last call carries all three chunks as one WAV.
+  assert.equal(calls.length, 3);
+  assert.equal(wavDurationSeconds(calls[2]).toFixed(1), "0.3");
+  nowMs = T0 + 3_000 + 2_500;
+  await h.handle({ type: "meeting_stop", meetingId: "m1", sessionId: "s1", lastSeq: 3 });
+  assert.equal(deps.captured.routed[0], "s1|[PAILot:meeting] AI, we can like on the watch do it.");
+  assert.equal(calls.length, 3); // flushing does not transcribe again
+});
+
+test("audio cap: a group never sends more than 25 s to STT", async () => {
+  const calls: Buffer[] = [];
+  const deps = makeDeps(piecesStt(() => "word", calls));
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  for (let i = 1; i <= 3; i++) {
+    await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: i, startedAt: T0 + i * 1_000, durationMs: 10_000, audioBase64: audioOf(i), sessionId: "s1" });
+  }
+  assert.ok(calls.every((w) => wavDurationSeconds(w) <= 25));
+  assert.equal(deps.captured.routed.length, 1); // third chunk would exceed 25 s -> previous group flushed
+});
+
+test("STT gets the transcript tail as prompt and the language locks after p >= 0.8", async () => {
+  const seen: Array<{ prompt?: string; language?: string }> = [];
+  const probs = [0.5, 0.9, 0.95];
+  let n = 0;
+  const deps = makeDeps("x");
+  deps.transcribe = async (_wav, opts) => {
+    seen.push({ prompt: opts?.prompt, language: opts?.language });
+    return { text: `sentence number ${n + 1}.`, lang: n === 1 ? "de" : "en", langProb: probs[n++] };
+  };
+  const h = new MeetingHandler(deps);
+  await h.handle({ type: "meeting_start", meetingId: "m1", sessionId: "s1", startedAt: T0 });
+  for (let i = 1; i <= 4; i++) {
+    nowMs = T0 + i * 10_000; // every chunk follows an idle gap -> one group each
+    await h.handle({ type: "meeting_chunk", meetingId: "m1", seq: i, startedAt: nowMs, audioBase64: audioOf(i), sessionId: "s1" });
+  }
+  assert.deepEqual(seen[0], { prompt: undefined, language: undefined });
+  assert.equal(seen[1].prompt, "sentence number 1.");
+  assert.equal(seen[1].language, undefined); // p = 0.5: not locked
+  assert.equal(seen[2].language, "de"); // call 2 detected "de" at 0.9 -> locked for the rest
+  assert.equal(seen[3].language, "de"); // later detections (en, 0.95) do not re-lock
+  assert.match(seen[3].prompt!, /sentence number 2\./);
+  assert.ok(seen[3].prompt!.length <= 200);
 });
