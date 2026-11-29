@@ -9,10 +9,13 @@
  *
  * Hub → app: ordinary text messages prefixed `[Meeting HH:MM:SS] `, flagged
  * `meeting:true` + `meetingId`. Text only — never audio/TTS.
- * Hub → session agent: one message per recognized turn, prefixed
- * `[PAILot:meeting] `. Per-turn (not batched until stop): lowest latency, and
- * the agent can react mid-meeting; batching would delay every turn to the end.
- * On stop: `"[PAILot:meeting] ended, transcript: <path>"`.
+ * Hub → session agent: turns are merged into one routed message until the text
+ * ends a sentence (., ?, !, …) AND ~2.5 s pass without a new turn, or a hard
+ * cap (20 s / 400 chars) is reached — continuous speech split by short breaths
+ * must not arrive as several agent messages. The transcript file keeps the
+ * per-turn lines (with timestamps) as today; only routing to the session and
+ * the app echo are merged. On stop the open buffer is flushed before the
+ * `"[PAILot:meeting] ended, transcript: <path>"` message.
  *
  * Transcript: `<appDir>/meetings/<meetingId>.md`, append-only, lines
  * `[HH:MM:SS] text` and `[HH:MM:SS-HH:MM:SS] -- gap (reason) --`. Out-of-order
@@ -105,11 +108,23 @@ function safeId(id: string): string {
   return id.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 128) || "meeting";
 }
 
+/** Sentence-final punctuation (incl. ellipsis) — marks a complete utterance. */
+const SENTENCE_END = /[.?!…]\s*$/;
+
+/** Idle gap after which a sentence-complete buffer is routed (ms). */
+export const MEETING_FLUSH_IDLE_MS = 2500;
+/** Hard cap: force-route even without sentence end (ms since first buffered turn). */
+export const MEETING_MAX_BUFFER_MS = 20_000;
+/** Hard cap: force-route even without sentence end (chars of buffered text). */
+export const MEETING_MAX_BUFFER_CHARS = 400;
+
 export class MeetingHandler {
   private deps: MeetingDeps;
   /** (meetingId, seq) already processed — idempotent against app retries. */
   private seen = new Set<string>();
   private active = new Map<string, { sessionId: string; startedAt?: number }>();
+  /** Per-meeting merge buffer: fragments awaiting a sentence end + idle gap. */
+  private buffers = new Map<string, { text: string; firstAt: number; lastAt: number }>();
 
   constructor(deps: MeetingDeps) {
     this.deps = deps;
@@ -171,9 +186,8 @@ export class MeetingHandler {
         const stamp = formatTime(ts);
         this.ensureTranscriptDir();
         await this.deps.appendFile(this.transcriptPath(meetingId), `[${stamp}] ${text}\n`);
-        await this.deps.routeToSession(sessionId, `[PAILot:meeting] ${text}`);
-        await this.deps.replyToApp(sessionId, `[Meeting ${stamp}] ${text}`, meetingId);
-        return `[PAILot] meeting ${meetingId} seq ${msg.seq}: routed "${text}"`;
+        await this.bufferTurn(meetingId, text, ts);
+        return `[PAILot] meeting ${meetingId} seq ${msg.seq}: buffered "${text}"`;
       }
 
       case "meeting_gap": {
@@ -198,6 +212,8 @@ export class MeetingHandler {
         for (const k of this.seen) {
           if (k.startsWith(`${meetingId}:`)) this.seen.delete(k);
         }
+        // Flush any incomplete utterance still in the merge buffer.
+        await this.flushBuffer(meetingId, sessionId, this.deps.now());
         const path = this.transcriptPath(meetingId);
         await this.deps.routeToSession(sessionId, `[PAILot:meeting] ended, transcript: ${path}`);
         await this.deps.replyToApp(sessionId, `[Meeting ended] transcript: ${path}`, meetingId);
@@ -207,6 +223,41 @@ export class MeetingHandler {
       default:
         return `[PAILot] unknown meeting type "${type}" — dropped`;
     }
+  }
+
+  /** Append a fragment to the merge buffer and route it if the flush rule fires. */
+  private bufferTurn(meetingId: string, text: string, ts: number): void {
+    // Gap measured BEFORE appending the new fragment: an arriving fragment is what
+    // proves the speaker paused. A trailing fragment with no successor is flushed
+    // by meeting_stop.
+    const prevLastAt = this.buffers.get(meetingId)?.lastAt ?? ts;
+    let buf = this.buffers.get(meetingId);
+    if (!buf) {
+      buf = { text, firstAt: ts, lastAt: ts };
+      this.buffers.set(meetingId, buf);
+    } else {
+      buf.text += " " + text;
+      buf.lastAt = ts;
+    }
+    const idle = ts - prevLastAt >= MEETING_FLUSH_IDLE_MS;
+    const endsSentence = SENTENCE_END.test(buf.text);
+    const capped = ts - buf.firstAt >= MEETING_MAX_BUFFER_MS || buf.text.length >= MEETING_MAX_BUFFER_CHARS;
+    if (endsSentence && idle || capped) void this.flushBuffer(meetingId, "", ts).catch(() => {});
+  }
+
+  /** Route the buffered text as one message and clear it. No-op when empty. */
+  private async flushBuffer(meetingId: string, sessionId: string, ts: number): Promise<void> {
+    const buf = this.buffers.get(meetingId);
+    if (!buf || !buf.text.trim()) {
+      this.buffers.delete(meetingId);
+      return;
+    }
+    this.buffers.delete(meetingId);
+    const active = this.active.get(meetingId);
+    const sid = sessionId || active?.sessionId || "";
+    if (!sid) return;
+    await this.deps.routeToSession(sid, `[PAILot:meeting] ${buf.text}`);
+    await this.deps.replyToApp(sid, `[Meeting ${formatTime(ts)}] ${buf.text}`, meetingId);
   }
 }
 
