@@ -1165,14 +1165,17 @@ server.tool(
 
 server.tool(
   "whatsapp_transcribe_last",
-  "Transcribe the newest voice note(s) already in a WhatsApp chat (on demand) and mirror the transcript back into that chat. Returns the transcript text. Fails with a clear error if the media can no longer be downloaded (expired keys) — nothing is posted then.",
+  "Transcribe the newest voice note(s) already in a WhatsApp chat (on demand). Returns the transcript text. By default the transcript is mirrored back into that chat; pass mirror=false to return it without posting. Fails with a clear error if the media can no longer be downloaded (expired keys) — nothing is posted then.",
   {
     jid: z.string().min(1).describe("Chat JID or phone number"),
     count: z.number().min(1).max(20).optional().describe("Number of newest voice notes to transcribe (default 1)"),
+    mirror: z.boolean().optional().describe("Post the transcript back into the chat (default true). false = return it only"),
   },
-  async ({ jid, count }) => {
+  async ({ jid, count, mirror }) => {
     try {
-      const r = await adapterCall("whazaa", "transcribe_last", { jid, count }) as any;
+      const params: Record<string, unknown> = { jid, count };
+      if (mirror !== undefined) params.mirror = mirror;
+      const r = await adapterCall("whazaa", "transcribe_last", params) as any;
       const items = r?.transcripts ?? [];
       if (items.length === 0) return ok("No voice notes transcribed.");
       const lines = items.map((t: any) => `${t.speaker}: ${t.transcript}`);
