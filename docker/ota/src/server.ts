@@ -35,6 +35,40 @@ app.get("/healthz", (_req, res) => {
   res.json({ ok: true });
 });
 
+// ── Router proxy (PAI cockpit through the hub) ──────────────────────────────
+//
+// The Mac app's Flow page and cockpit data live on the local router at
+// :8790. Exposing that port directly would widen the tailnet surface; these
+// two routes relay it over the hub's existing HTTPS endpoint. Read-only, so
+// no publisher gate — same as /api/apps reads. Unreachable router → 502 JSON,
+// never a hang: every fetch is bounded.
+
+const ROUTER_BASE = (process.env.PAI_ROUTER_URL ?? "http://127.0.0.1:8790").replace(/\/+$/, "");
+const ROUTER_TIMEOUT_MS = 3000;
+
+async function proxyRouter(req: Request, res: Response, path: string, contentType: string): Promise<void> {
+  try {
+    const upstream = await fetch(`${ROUTER_BASE}${path}`, { signal: AbortSignal.timeout(ROUTER_TIMEOUT_MS) });
+    const body = await upstream.text();
+    if (!upstream.ok) {
+      res.status(upstream.status).json({ error: `router returned status ${upstream.status}` });
+      return;
+    }
+    res.set("Content-Type", contentType);
+    res.send(body);
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+app.get("/flow", (req: Request, res: Response) => {
+  void proxyRouter(req, res, "/cockpit/flow", "text/html");
+});
+
+app.get("/api/flow.json", (req: Request, res: Response) => {
+  void proxyRouter(req, res, "/cockpit/flow.json", "application/json");
+});
+
 // ── Apps API ────────────────────────────────────────────────────────────────
 
 app.get("/api/apps", (_req, res) => {

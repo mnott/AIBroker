@@ -71,6 +71,7 @@ import { getAllPersistentSessionNames, getPersistentSessionName, lookupPersisten
 import { claimItermSessionName } from "../../daemon/session-naming.js";
 import { discoverLiveSessions, isClaudeRelated, listedLiveIds, resumableSessionsForDir } from "../../core/session-discovery.js";
 import { resolveLaunchDir } from "../../core/launch-dir.js";
+import { handleRouterVerb } from "./router-proxy.js";
 
 /**
  * Enrich snapshots with paiName from the persistent JSON store.
@@ -1340,6 +1341,10 @@ export async function startWsGateway(onMessage: (text: string, timestamp: number
           const args = (msg.args ?? {}) as Record<string, unknown>;
           log(`[PAILot] ← command: ${command}`);
 
+          // Hub verbs over the local PAI router — answered before the WS
+          // session dispatcher, same as the MQTT path.
+          if (await handleRouterVerb(command, args)) return;
+
           switch (command) {
             case "sessions":
               await handleSessionsCommand(ws);
@@ -1812,6 +1817,11 @@ export function stopWsGateway(): void {
  * Replicates the WS command dispatcher for MQTT-only clients.
  */
 export async function handleMqttCommand(command: string, args: Record<string, unknown> = {}): Promise<void> {
+  // Hub verbs over the local PAI router (cockpit queue/act/limits/flow) are
+  // answered before session plumbing: they need no hybridManager and must not
+  // be swallowed by the guard below.
+  if (await handleRouterVerb(command, args)) return;
+
   if (!hybridManager) {
     log(`[MQTT] command ${command} — no hybridManager`);
     return;
