@@ -30,7 +30,8 @@ export function createFlowPageServer(token: string, deps: { fetch: (url: string,
   return createServer(async (req, res) => {
     const path = (req.url ?? "").split("?")[0];
     if (req.method !== "GET") { res.writeHead(405).end("method not allowed"); return; }
-    if (!tokenMatches(token, req.headers["x-pailot-auth"])) {
+    const hdr = req.headers["x-pailot-auth"];
+    if (!tokenMatches(token, typeof hdr === "string" ? hdr : undefined)) {
       log(`[FlowPage] 401 for ${path} from ${req.socket.remoteAddress ?? "?"}`);
       res.writeHead(401).end("unauthorized");
       return;
