@@ -63,6 +63,7 @@ import {
   getMqttClientCount,
   getMqttAppClientCount,
 } from "./mqtt-broker.js";
+import { handleRouterCommand, proxyRouterPage } from "./router-proxy.js";
 import { sendPush as apnsSendPush } from "../../apns/client.js";
 import { cachePushAudio, isPushAudioEnabled, getPushAudioPort } from "./push-audio-server.js";
 import { readAttachment, withNote, type AttachmentRef, getAfter as mqGetAfter, getLatestSeq as mqGetLatestSeq, enqueue as mqEnqueue, isContentType as mqIsContentType } from "./message-queue.js";
@@ -2135,6 +2136,15 @@ export async function handleMqttCommand(command: string, args: Record<string, un
       for (const r of replays) mqttPublishReplay(r);
 
       await handleMqttCommand("sessions");
+      break;
+    }
+    case "pai.workers.list":
+    case "pai.worker.act":
+    case "pai.limits":
+    case "pai.flow": {
+      // PAI cockpit views: proxy to the local router and answer on pailot/control/out.
+      const reply = await handleRouterCommand({ fetch: globalThis.fetch }, command, args);
+      mqttPublishControl({ type: command, requestId: (args.requestId as string | undefined), ...reply });
       break;
     }
     default:
