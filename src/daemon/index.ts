@@ -736,6 +736,7 @@ export async function startDaemon(options?: {
     });
   } catch (e) { log(`AppChannel: start failed: ${e}`); }
   try { (await import("../adapters/pailot/push-audio-server.js")).startPushAudioServer(); } catch (e) { log(`PushAudio: start failed: ${e}`); }
+  try { (await import("../adapters/pailot/flow-page-server.js")).startFlowPageServer(); } catch (e) { log(`FlowPage: start failed: ${e}`); }
   void import("../core/stt.js").then((m) => m.prewarmWhisperServer()).catch(() => { /* optional */ });
   try { (await import("../adapters/pailot/ble-bridge.js")).startBleBridge(); } catch (e) { log(`BLE: start failed: ${e}`); }
   try { (await import("../adapters/pailot/p2p-bridge.js")).startP2pBridge(); } catch (e) { log(`P2P: start failed: ${e}`); }

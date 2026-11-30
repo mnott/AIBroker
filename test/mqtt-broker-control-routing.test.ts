@@ -113,3 +113,237 @@ test("latin1-encoded payload (old addString behaviour) corrupts umlauts — prov
   assert.notEqual(content, UMLAUTS, "latin1 wire bytes must NOT round-trip (guards the app-side fix)");
   assert.ok(content.includes("Qualit�"), 'the reported corruption: "ä" -> U+FFFD');
 });
+
+/**
+ * PAILot cockpit bridge (Package A): pai.workers.list / pai.worker.act /
+ * pai.limits / pai.flow proxied to the PAI router, plus the hub-side
+ * /pai/flow page. Tests use a fake router — never the real one on :8790.
+ */
+import { handleRouterCommand, validateWorkerAct, proxyRouterPage, routerBase, DEFAULT_ROUTER_BASE } from "../src/adapters/pailot/router-proxy.js";
+import { tokenMatches, createFlowPageServer } from "../src/adapters/pailot/flow-page-server.js";
+
+type FakeCall = { url: string; method: string; body?: string };
+
+function fakeRouter(routes: Record<string, { status?: number; body: string; contentType?: string }>) {
+  const calls: FakeCall[] = [];
+  const fetch = async (url: string, init?: RequestInit): Promise<Response> => {
+    const path = new URL(url).pathname;
+    const method = (init?.method ?? "GET").toUpperCase();
+    calls.push({ url, method, body: typeof init?.body === "string" ? init.body : undefined });
+    const r = routes[path];
+    if (!r) return new Response("not found", { status: 404 });
+    return new Response(r.body, { status: r.status ?? 200, headers: { "content-type": r.contentType ?? "application/json" } });
+  };
+  return { fetch, calls };
+}
+
+const QUEUE = JSON.stringify({ now: 1, sessions: [], plans: [], panes: [{ id: "pane-1", label: "x" }] });
+const LIMITS = JSON.stringify({ now: 2, limits: [{ provider: "anthropic", kind: "plan" }] });
+const FLOW = JSON.stringify({ nodes: [{ id: "session:A", state: "live" }] });
+
+test("pai.workers.list proxies GET /cockpit/queue and returns parsed JSON", async () => {
+  const { fetch, calls } = fakeRouter({ "/cockpit/queue": { body: QUEUE } });
+  const reply = await handleRouterCommand({ fetch }, "pai.workers.list");
+  assert.equal(reply.ok, true);
+  assert.deepEqual(reply.data, JSON.parse(QUEUE));
+  assert.equal(calls[0].method, "GET");
+  assert.equal(calls[0].url, `${DEFAULT_ROUTER_BASE}/cockpit/queue`);
+});
+
+test("pai.limits proxies GET /cockpit/limits", async () => {
+  const { fetch, calls } = fakeRouter({ "/cockpit/limits": { body: LIMITS } });
+  const reply = await handleRouterCommand({ fetch }, "pai.limits");
+  assert.equal(reply.ok, true);
+  assert.deepEqual(reply.data, JSON.parse(LIMITS));
+  assert.equal(calls[0].url, `${DEFAULT_ROUTER_BASE}/cockpit/limits`);
+});
+
+test("pai.flow proxies GET /cockpit/flow.json", async () => {
+  const { fetch, calls } = fakeRouter({ "/cockpit/flow.json": { body: FLOW } });
+  const reply = await handleRouterCommand({ fetch }, "pai.flow");
+  assert.equal(reply.ok, true);
+  assert.deepEqual(reply.data, JSON.parse(FLOW));
+  assert.equal(calls[0].url, `${DEFAULT_ROUTER_BASE}/cockpit/flow.json`);
+});
+
+test("pai.worker.act POSTs the validated body to /cockpit/queue/act", async () => {
+  const { fetch, calls } = fakeRouter({ "/cockpit/queue/act": { body: JSON.stringify({ ok: true, message: "paused" }) } });
+  const reply = await handleRouterCommand(
+    { fetch },
+    "pai.worker.act",
+    { id: "20261130-050859-46421", action: "pause" },
+  );
+  assert.equal(reply.ok, true);
+  assert.equal(calls[0].method, "POST");
+  assert.equal(calls[0].url, `${DEFAULT_ROUTER_BASE}/cockpit/queue/act`);
+  assert.deepEqual(JSON.parse(calls[0].body!), { id: "20261130-050859-46421", action: "pause" });
+});
+
+test("pai.worker.act passes level only when it is an integer", async () => {
+  const { fetch, calls } = fakeRouter({ "/cockpit/queue/act": { body: JSON.stringify({ ok: true }) } });
+  await handleRouterCommand({ fetch }, "pai.worker.act", { id: "20261130-050859-46421", action: "priority", level: 3 });
+  assert.deepEqual(JSON.parse(calls[0].body!), { id: "20261130-050859-46421", action: "priority", level: 3 });
+
+  calls.length = 0;
+  await handleRouterCommand({ fetch }, "pai.worker.act", { id: "20261130-050859-46421", action: "priority" });
+  assert.deepEqual(JSON.parse(calls[0].body!), { id: "20261130-050859-46421", action: "priority" });
+});
+
+test("validateWorkerAct rejects bad ids, unknown actions and non-integer levels", () => {
+  const reject = (args: Record<string, unknown>): string => {
+    const v = validateWorkerAct(args);
+    assert.ok("ok" in v, `expected rejection for ${JSON.stringify(args)}`);
+    return (v as { code?: string }).code!;
+  };
+  assert.equal(reject({ id: "bogus", action: "pause" }), "bad_id");
+  assert.equal(reject({ id: "20261130-050859-x", action: "pause" }), "bad_id"); // non-digit third segment
+  assert.equal(reject({ id: 7, action: "pause" }), "bad_id"); // non-string
+  assert.equal(reject({ id: "20261130-050859-46421", action: "kill" }), "bad_action");
+  assert.equal(reject({ id: "20261130-050859-46421", action: "pause", level: 1.5 }), "bad_level");
+  const ok = validateWorkerAct({ id: "20261130-050859-46421", action: "stop" });
+  assert.equal("ok" in ok, false);
+});
+
+test("a rejected act never reaches the router", async () => {
+  const { fetch, calls } = fakeRouter({ "/cockpit/queue/act": { body: JSON.stringify({ ok: true }) } });
+  const reply = await handleRouterCommand({ fetch }, "pai.worker.act", { id: "not-a-worker", action: "stop" });
+  assert.equal(reply.ok, false);
+  assert.equal(reply.code, "bad_id");
+  assert.equal(calls.length, 0, "validation must reject before any router call");
+});
+
+test("router HTTP error -> router_error; unreachable -> router_unreachable", async () => {
+  const { fetch } = fakeRouter({ "/cockpit/queue": { status: 500, body: "boom" } });
+  const errReply = await handleRouterCommand({ fetch }, "pai.workers.list");
+  assert.equal(errReply.ok, false);
+  assert.equal(errReply.code, "router_error");
+  assert.match(errReply.message!, /HTTP 500/);
+
+  const throwing = async (): Promise<Response> => { throw new Error("ECONNREFUSED"); };
+  const unreachable = await handleRouterCommand({ fetch: throwing }, "pai.limits");
+  assert.equal(unreachable.ok, false);
+  assert.equal(unreachable.code, "router_unreachable");
+});
+
+test("unknown command is refused without touching the router", async () => {
+  const { fetch, calls } = fakeRouter({ "/cockpit/queue": { body: QUEUE } });
+  const reply = await handleRouterCommand({ fetch }, "pai.shutdown");
+  assert.equal(reply.ok, false);
+  assert.equal(reply.code, "unknown_command");
+  assert.equal(calls.length, 0);
+});
+
+test("routerBase: config wins over env, env over default", () => {
+  const saved = process.env.PAI_ROUTER_URL;
+  try {
+    delete process.env.PAI_ROUTER_URL;
+    assert.equal(routerBase({}), DEFAULT_ROUTER_BASE);
+    process.env.PAI_ROUTER_URL = "http://example.test:9000";
+    assert.equal(routerBase({}), "http://example.test:9000");
+    assert.equal(routerBase({ routerBase: "http://cfg.test:1" }), "http://cfg.test:1");
+  } finally {
+    if (saved === undefined) delete process.env.PAI_ROUTER_URL; else process.env.PAI_ROUTER_URL = saved;
+  }
+});
+
+test("/pai/flow proxies the HTML page and rewrites router fetches to /pai/", async () => {
+  const html = `<html><script>fetch("/cockpit/flow.json"); fetch("/cockpit/queue?x=1");</script></html>`;
+  const { fetch, calls } = fakeRouter({ "/cockpit/flow": { body: html, contentType: "text/html" } });
+  const page = await proxyRouterPage({ fetch }, "/pai/flow");
+  assert.ok(page);
+  assert.equal(page.status, 200);
+  const out = page.body.toString("utf8");
+  assert.match(out, /fetch\("\/pai\/flow\.json"\)/);
+  assert.doesNotMatch(out, /\/cockpit\//, "no absolute router path may survive");
+  assert.equal(calls[0].url, `${DEFAULT_ROUTER_BASE}/cockpit/flow`);
+});
+
+test("/pai/flow.json is proxied verbatim", async () => {
+  const { fetch } = fakeRouter({ "/cockpit/flow.json": { body: FLOW } });
+  const page = await proxyRouterPage({ fetch }, "/pai/flow.json");
+  assert.ok(page);
+  assert.equal(page.body.toString("utf8"), FLOW);
+});
+
+test("proxyRouterPage refuses every other path without calling the router", async () => {
+  const { fetch, calls } = fakeRouter({ "/cockpit/queue": { body: QUEUE }, "/cockpit/limits": { body: LIMITS } });
+  for (const p of ["/pai/queue", "/pai/limits", "/pai/act", "/", "/cockpit/flow", "/pai/flow/../cockpit/queue"]) {
+    assert.equal(await proxyRouterPage({ fetch }, p), null, `${p} must not be proxied`);
+  }
+  assert.equal(calls.length, 0, "refused paths must produce zero router calls");
+});
+
+test("tokenMatches: exact accepted, wrong/short/long/missing rejected", () => {
+  assert.equal(tokenMatches("s3cr3t", "s3cr3t"), true);
+  assert.equal(tokenMatches("s3cr3t", "s3cr3x"), false);
+  assert.equal(tokenMatches("s3cr3t", "s3c"), false);
+  assert.equal(tokenMatches("s3cr3t", "s3cr3t!"), false);
+  assert.equal(tokenMatches("s3cr3t", undefined), false);
+});
+
+/** Drive the flow page server over a real loopback socket against a fake router. */
+async function withFlowPage(
+  token: string,
+  routes: Record<string, { status?: number; body: string; contentType?: string }>,
+  run: (base: string, calls: FakeCall[]) => Promise<void>,
+): Promise<void> {
+  const { fetch, calls } = fakeRouter(routes);
+  const server = createFlowPageServer(token, { fetch });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    await run(`http://127.0.0.1:${port}`, calls);
+  } finally {
+    await new Promise<void>((resolve) => server.close(resolve));
+  }
+}
+
+test("flow page: 401 without the device token, 401 with a wrong one", async () => {
+  await withFlowPage("secret-token", { "/cockpit/flow.json": { body: FLOW } }, async (base) => {
+    const noAuth = await fetch(`${base}/pai/flow.json`);
+    assert.equal(noAuth.status, 401);
+    const wrong = await fetch(`${base}/pai/flow.json`, { headers: { "x-pailot-auth": "nope" } });
+    assert.equal(wrong.status, 401);
+  });
+});
+
+test("flow page: valid token serves /pai/flow.json and /pai/flow", async () => {
+  const html = `<html><script>fetch("/cockpit/flow.json");</script></html>`;
+  await withFlowPage(
+    "secret-token",
+    { "/cockpit/flow.json": { body: FLOW }, "/cockpit/flow": { body: html, contentType: "text/html" } },
+    async (base) => {
+      const auth = { "x-pailot-auth": "secret-token" };
+      const json = await fetch(`${base}/pai/flow.json`, { headers: auth });
+      assert.equal(json.status, 200);
+      assert.deepEqual(await json.json(), JSON.parse(FLOW));
+      const page = await fetch(`${base}/pai/flow`, { headers: auth });
+      assert.equal(page.status, 200);
+      const body = await page.text();
+      assert.match(body, /fetch\("\/pai\/flow\.json"\)/);
+      assert.doesNotMatch(body, /\/cockpit\//);
+    },
+  );
+});
+
+test("flow page: other paths are 404 and never reach the router", async () => {
+  await withFlowPage(
+    "secret-token",
+    { "/cockpit/queue": { body: QUEUE }, "/cockpit/limits": { body: LIMITS } },
+    async (base, calls) => {
+      const auth = { "x-pailot-auth": "secret-token" };
+      for (const p of ["/pai/queue", "/pai/limits", "/", "/install/pailot/"]) {
+        const res = await fetch(`${base}${p}`, { headers: auth });
+        assert.equal(res.status, 404, `${p} must be refused`);
+      }
+      assert.equal(calls.length, 0);
+    },
+  );
+});
+
+test("flow page: non-GET methods are 405", async () => {
+  await withFlowPage("secret-token", { "/cockpit/queue/act": { body: JSON.stringify({ ok: true }) } }, async (base) => {
+    const res = await fetch(`${base}/pai/flow.json`, { method: "POST", headers: { "x-pailot-auth": "secret-token" } });
+    assert.equal(res.status, 405);
+  });
+});
