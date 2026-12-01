@@ -21,7 +21,29 @@ const NOW = new Date(2026, 11, 1, 4, 20, 0).getTime();
 const PANE = "▄▄▄ ▄▄▄\n\n ● Working…\n";
 
 mock.module("../src/core/session-discovery.js", {
-  namedExports: { ...(await import("../src/core/session-discovery.js")), discoverLiveSessions: () => [{ id: SID, aibrokerId: SID, name: "PAI", paiName: "PAI" }] },
+  namedExports: {
+    ...(await import("../src/core/session-discovery.js")),
+    discoverLiveSessions: () => [{ id: SID, aibrokerId: SID, name: "PAI", paiName: "PAI" }],
+    discoverLiveSessionsAsync: async () => [{ id: SID, aibrokerId: SID, name: "PAI", paiName: "PAI" }],
+  },
+});
+
+// The tick reads the pane through session-content.js; without a mock the read
+// fails in the sandbox and the tick skips the session before the alert runs.
+mock.module("../src/daemon/session-content.js", {
+  namedExports: {
+    ...(await import("../src/daemon/session-content.js")),
+    readSessionContent: async () => ({ sessionId: SID, name: "PAI", content: PANE, lineCount: 3, atPrompt: false, paiName: "PAI" }),
+    readSessionContentAsync: async () => ({ sessionId: SID, name: "PAI", content: PANE, lineCount: 3, atPrompt: false, paiName: "PAI" }),
+  },
+});
+
+// A reliable enumeration is what keeps the session managed instead of dropped.
+mock.module("../src/transport/sync-facade.js", {
+  namedExports: {
+    ...(await import("../src/transport/sync-facade.js")),
+    wasLastEnumerationReliable: () => true,
+  },
 });
 
 const routed: [string, string, string][] = [];
