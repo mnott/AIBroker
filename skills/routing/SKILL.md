@@ -19,6 +19,7 @@ description: >
 | `[Telex]` | Telegram text | `telegram_send` |
 | `[Telex:voice]` | Telegram voice | `telegram_tts` |
 | `[PAILot]` | PAILot text | `pailot_send` |
+| `[Obsidian:<vault>]` | Obsidian side pane | `obsidian_send` (vault from the prefix; only for prefixed messages) |
 | `[PAILot:voice]` | PAILot voice | `pailot_tts` |
 | `[Session:NAME]` | another Claude session | `aibroker_send_to_session` |
 | `[Broadcast:NAME]` | a shout to all sessions | answer with `aibroker_broadcast_reply` only when it asks (reply id is in the message), otherwise read and carry on — never block on it |

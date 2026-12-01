@@ -35,6 +35,7 @@ import { publishOta } from "../ota/publish.js";
 import { realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { WatcherClient } from "../ipc/client.js";
+import { loadVaults, vaultPath, appendChat } from "../daemon/obsidian-chat.js";
 
 const DAEMON_SOCKET = "/tmp/aibroker.sock";
 
@@ -226,6 +227,7 @@ const server = new McpServer(
       "",
       "- No prefix = terminal: reply in the terminal only, never call a send/tts tool.",
       "- Prefixed = channel: reply with the tool for that prefix. `[Whazaa]` `whatsapp_send`, `[Telex]` `telegram_send`, `[PAILot]` `pailot_send`; `:voice` variants use the matching `_tts` tool, never `_send`.",
+      "- `[Obsidian:<vault>]`: reply with `obsidian_send(vault=<vault>, message=...)`, ONLY for messages carrying that prefix; never for terminal, meeting or call traffic.",
       "- `[Session:NAME]`: reply via `aibroker_send_to_session(target=NAME, message=...)`.",
       "- `[Task]` is a work order (close with `pai task done <id>`); `[Task:comment]` is a correction; `[Keepalive]` needs no tools.",
       "- Never open a blocking interactive prompt for a channel message; decide it or ask on the source channel.",
@@ -1396,6 +1398,21 @@ server.tool(
       const r = await hub.call_raw("pailot_send", { text: message, voice: true, voiceName: voice, speed, sessionId }) as any;
       const chunks = r?.chunks ?? 1;
       return ok(chunks > 1 ? `Sent ${chunks} voice notes.` : "Sent.");
+    } catch (e) { return err(e); }
+  },
+);
+
+server.tool(
+  "obsidian_send",
+  "Reply into an Obsidian side pane. ONLY use when the user's message started with [Obsidian:<vault>]; vault = the name from that prefix. Never for terminal, meeting or call traffic.",
+  {
+    vault: z.string().min(1).describe("Vault name from the [Obsidian:<vault>] prefix."),
+    message: z.string().min(1).describe("Reply text (markdown)."),
+  },
+  async ({ vault, message }) => {
+    try {
+      appendChat(vaultPath(vault, loadVaults()), "session", message);
+      return ok("Sent.");
     } catch (e) { return err(e); }
   },
 );
