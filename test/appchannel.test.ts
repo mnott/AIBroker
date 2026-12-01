@@ -265,3 +265,41 @@ describe("appchannel bind default", () => {
     assert.equal(m.getAppChannelBind(), "127.0.0.1");
   });
 });
+
+describe("own ingress route", () => {
+  const mk2 = () => {
+    const deliver = mock.fn();
+    const ch = new AppChannel({ deliver }, { tokens: { Acme: ["t1"], Other: ["t2"] } });
+    return { ch, deliver };
+  };
+  const hi = (app: string, token: string) => ({ v: 1 as const, type: "hello" as const, app, paneId: "p", token });
+  it("inbound text carries only the app tag, never [PAILot]", async () => {
+    const { ch, deliver } = mk2();
+    const { p } = pane(ch, conn(), hi("Acme", "t1"));
+    await ch.handleMessage(p, msg("s1", "hello"));
+    await ch.handleMessage(p, msg("s1", "see", { doc: { path: "a.md" } } as any));
+    const texts = deliver.mock.calls.map((c) => c.arguments[1] as string);
+    console.log("inbound:", texts);
+    assert.ok(texts.every((t) => !t.includes("[PAILot]")));
+    assert.equal(texts[0], "[Acme] hello");
+  });
+  it("reply with app filter reaches only that app's panes and counts them", async () => {
+    const { ch } = mk2();
+    const a = pane(ch, conn(), hi("Acme", "t1")), o = pane(ch, conn(), hi("Other", "t2"));
+    await ch.handleMessage(a.p, msg("s1", "x"));
+    await ch.handleMessage(o.p, msg("s1", "y"));
+    const n = ch.reply("s1", "answer", undefined, "Acme");
+    console.log("app_send reached:", n);
+    assert.equal(n, 1);
+    assert.equal(a.c.sent.filter((f) => f.type === "reply").length, 1);
+    assert.equal(o.c.sent.filter((f) => f.type === "reply").length, 0);
+    assert.equal(ch.reply("s1", "z", undefined, "Nobody"), 0);
+  });
+  it("pailot_send / AIBP text path no longer echo to panes", async () => {
+    const { readFileSync } = await import("node:fs");
+    for (const f of ["src/daemon/core-handlers.ts", "src/daemon/index.ts"]) {
+      const src = readFileSync(f, "utf8");
+      assert.ok(!/getAppChannel\(\)\.reply\(sessionId, (text!|p\.content)\)/.test(src), f);
+    }
+  });
+});

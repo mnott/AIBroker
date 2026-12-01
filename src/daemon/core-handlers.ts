@@ -2021,12 +2021,25 @@ export function registerCoreHandlers(
         } else {
           await broadcastText(text!, sessionId);
         }
-        if (sessionId) { try { getAppChannel().reply(sessionId, text!); } catch { /* best effort */ } }
       }
       return { ok: true, result: { sent: true } };
     } catch (e) {
       return { ok: false, error: `pailot_send failed: ${e instanceof Error ? e.message : String(e)}` };
     }
+  });
+
+  /**
+   * app_send — answer app panes (appchannel) only; never reaches the PAILot phone app.
+   */
+  server.on("app_send", async (req) => {
+    const { app, text, sessionId: callerSessionId } = req.params as { app?: string; text?: string; sessionId?: string };
+    if (!app || !text) return { ok: false, error: "app and text are required" };
+    const tmuxStable = req.tmuxPane ? (aibrokerIdForPane(req.tmuxPane) ?? req.tmuxPane) : undefined;
+    const sessionId = tmuxStable || callerSessionId || lastRoutedSessionId || activeItermSessionId || undefined;
+    if (!sessionId) return { ok: false, error: "app_send: cannot resolve the session" };
+    const reached = getAppChannel().reply(sessionId, text, undefined, app);
+    if (reached === 0) return { ok: false, error: `no pane of ${app} is listening` };
+    return { ok: true, result: { sent: true, panes: reached } };
   });
 
   /**

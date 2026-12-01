@@ -56,6 +56,7 @@ The MCP server injects routing rules into its system instructions (`instructions
 | `[Telex:voice]` | Telegram voice | `telegram_tts` |
 | `[PAILot]` | PAILot text | `pailot_send` |
 | `[PAILot:voice]` | PAILot voice | `pailot_tts` |
+| `[<App>]` / `[<App>:doc …]` | app pane (appchannel) | `app_send(app=<App>)` |
 | `[Session:NAME]` | another Claude session | `aibroker_send_to_session` |
 | `[Broadcast:NAME]` | a shout to all sessions | answer with `aibroker_broadcast_reply` only when it asks (reply id is in the message), otherwise read and carry on — never block on it |
 | `[Keepalive]` | cache beat | no reply, no tools, at most one word |
