@@ -99,6 +99,57 @@ describe("channel", () => {
     assert.equal(deliver.mock.calls.length, 0);
     match(c.sent.at(-1), { code: "session_not_found" });
   });
+  describe("name addressing", () => {
+    const ID = "0019FEFA-8440-4D19-BEC0-13F3983DA49A";
+    function mkN(aliases: Array<{ id: string; names: string[] }>) {
+      const deliver = mock.fn();
+      const ch = new AppChannel(
+        { deliver, sessionExists: (id) => aliases.some((a) => a.id === id), sessionAliases: () => aliases },
+        { tokens: { CaseLeaf: ["secret"] } },
+      );
+      return { ch, deliver };
+    }
+    it("name resolves, delivers to id, reply reaches pane with the name", async () => {
+      const { ch, deliver } = mkN([{ id: ID, names: ["Capgemini", "Capgemini"] }]);
+      const { c, p } = pane(ch);
+      await ch.handleMessage(p, msg("capgemini"));
+      assert.equal(deliver.mock.calls[0].arguments[0], ID);
+      match(c.sent.at(-1), { type: "ack" });
+      assert.equal(ch.reply(ID, "yo"), 1);
+      match(c.sent.at(-1), { type: "reply", session: "capgemini", text: "yo" });
+    });
+    it("known to live enumeration but not to the manager cache (async deps)", async () => {
+      const live = [{ id: ID, names: ["Capgemini", "Capgemini"] }];
+      const deliver = mock.fn();
+      const ch = new AppChannel(
+        { deliver, sessionExists: async (id) => live.some((a) => a.id === id), sessionAliases: async () => live },
+        { tokens: { CaseLeaf: ["secret"] } },
+      );
+      const { c, p } = pane(ch);
+      await ch.handleMessage(p, msg(ID));
+      await ch.handleMessage(p, msg("Capgemini"));
+      assert.equal(deliver.mock.calls.length, 2);
+      assert.equal(deliver.mock.calls[1].arguments[0], ID);
+      match(c.sent.at(-1), { type: "ack" });
+    });
+    it("id still works", async () => {
+      const { ch, deliver } = mkN([{ id: ID, names: ["Capgemini"] }]);
+      const { c, p } = pane(ch);
+      await ch.handleMessage(p, msg(ID));
+      assert.equal(deliver.mock.calls[0].arguments[0], ID);
+      assert.equal(ch.reply(ID, "yo"), 1);
+      match(c.sent.at(-1), { session: ID });
+    });
+    it("ambiguous and unknown", async () => {
+      const { ch, deliver } = mkN([{ id: "a", names: ["X"] }, { id: "b", names: ["x"] }]);
+      const { c, p } = pane(ch);
+      await ch.handleMessage(p, msg("X"));
+      match(c.sent.at(-1), { code: "session_ambiguous" });
+      await ch.handleMessage(p, msg("nope"));
+      match(c.sent.at(-1), { code: "session_not_found" });
+      assert.equal(deliver.mock.calls.length, 0);
+    });
+  });
   it("routes replies only to the pane that spoke; drops otherwise; expires", async () => {
     let t = 1000;
     const { ch } = mk({ now: () => t });
