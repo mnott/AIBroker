@@ -732,7 +732,13 @@ export async function startDaemon(options?: {
   try {
     (await import("../adapters/appchannel/server.js")).startAppChannelServer({
       deliver: (sessionId, text) => { aibpBridge.routeFromMobile(sessionId, text); },
-      sessionExists: (id) => manager.knownSessions().some((x) => x.backendSessionId === id) || manager.listSessions().some((x) => x.backendSessionId === id),
+      // Same live enumeration aibroker_sessions uses, not only the manager cache
+      // (which lacks live tabs until they have been active).
+      sessionExists: async (id) => manager.knownSessions().some((x) => x.backendSessionId === id)
+        || manager.listSessions().some((x) => x.backendSessionId === id)
+        || (await discoverLiveSessions({ fresh: true })).some((x) => !x.workerPane && x.id === id),
+      sessionAliases: async () => (await discoverLiveSessions({ fresh: true }))
+        .filter((x) => !x.workerPane).map((x) => ({ id: x.id, names: [x.paiName, x.tabTitle] })),
     });
   } catch (e) { log(`AppChannel: start failed: ${e}`); }
   try { (await import("../adapters/pailot/push-audio-server.js")).startPushAudioServer(); } catch (e) { log(`PushAudio: start failed: ${e}`); }

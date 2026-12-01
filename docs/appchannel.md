@@ -33,14 +33,14 @@ Hub to client:
 - `reply {session, text, inReplyTo?}`
 - `action {actionId, session, action: {kind: "reply"|"mark"|"revise"|string, args}, needsConfirm: true}`
 - `ack {id}`
-- `error {code, message}`: `auth`, `bad_frame`, `hello_required`, `hello_timeout`, `session_not_found`, `rate_limited`, `unknown_action`, `deliver_failed`
+- `error {code, message}`: `auth`, `bad_frame`, `hello_required`, `hello_timeout`, `session_not_found`, `session_ambiguous`, `rate_limited`, `unknown_action`, `deliver_failed`
 - `pong`
 
 The text typed into the session is a single line: `[CaseLeaf:doc file=<id> page=3 marks=a,b] "selected text" user text`. Newlines are collapsed, brackets and control characters stripped from ids, the app name reduced to `[A-Za-z0-9_-]`. Without document context: `[CaseLeaf] user text`.
 
 ## Session addressing
 
-Every `message` names its `session` explicitly. The pane remembers its session; which session is the default (e.g. one per project) is the app's decision. The hub only requires that the session exists (`session_not_found` otherwise).
+Every `message` names its `session` explicitly. The pane remembers its session; which session is the default (e.g. one per project) is the app's decision. `session` is the backend session id or a stable session name (paiName, then tabTitle; case-insensitive, must be unique: `session_ambiguous` otherwise). The hub resolves it once per message, delivers to the resolved id and routes replies back to the pane; the `reply` frame echoes the `session` value the pane sent. Unknown: `session_not_found`.
 
 ## Replies
 

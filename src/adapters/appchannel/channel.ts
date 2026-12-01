@@ -13,7 +13,9 @@ type Msg = Extract<ClientFrame, { type: "message" }>;
 export interface Pane { conn: PaneConn; app: string; paneId: string; stamps: number[] }
 export interface AppChannelDeps {
   deliver(sessionId: string, text: string): Promise<void> | void;
-  sessionExists?(id: string): boolean;
+  sessionExists?(id: string): boolean | Promise<boolean>;
+  /** Stable names (paiName, tabTitle, ...) per backend session id, for name addressing. */
+  sessionAliases?(): Array<{ id: string; names: Array<string | null | undefined> }> | Promise<Array<{ id: string; names: Array<string | null | undefined> }>>;
   now?: () => number;
 }
 export interface AppChannelOpts {
@@ -32,6 +34,7 @@ export class AppChannel {
   private lastSpoke = new Map<string, Map<Pane, number>>(); // session -> pane -> time
   private pending = new Map<string, { panes: Set<Pane>; resolve: (r: ActionResult) => void; timer: ReturnType<typeof setTimeout> }>();
   private panes = new Set<Pane>();
+  private sent = new Map<Pane, Map<string, string>>(); // pane -> resolved id -> session value the pane sent
   private now: () => number;
   private replyWindow: number;
   private actionTtl: number;
@@ -62,6 +65,7 @@ export class AppChannel {
 
   unregister(pane: Pane): void {
     this.panes.delete(pane);
+    this.sent.delete(pane);
     for (const m of this.lastSpoke.values()) m.delete(pane);
     for (const [id, p] of this.pending) {
       p.panes.delete(pane);
@@ -74,16 +78,33 @@ export class AppChannel {
     pane.stamps = pane.stamps.filter((s) => t - s < 60_000);
     if (pane.stamps.length >= this.rateLimit) { pane.conn.send(err("rate_limited", "too many messages")); return false; }
     pane.stamps.push(t);
-    if (this.deps.sessionExists && !this.deps.sessionExists(f.session)) {
-      pane.conn.send(err("session_not_found", "no such session")); return false;
-    }
-    try { await this.deps.deliver(f.session, formatInbound(pane.app, f.text, f.context)); }
+    const sid = await this.resolveSession(f.session);
+    if (sid === "ambiguous") { pane.conn.send(err("session_ambiguous", "session name matches several sessions")); return false; }
+    if (sid === null) { pane.conn.send(err("session_not_found", "no such session")); return false; }
+    try { await this.deps.deliver(sid, formatInbound(pane.app, f.text, f.context)); }
     catch (e) { pane.conn.send(err("deliver_failed", e instanceof Error ? e.message : "delivery failed")); return false; }
-    let m = this.lastSpoke.get(f.session);
-    if (!m) this.lastSpoke.set(f.session, (m = new Map()));
+    let m = this.lastSpoke.get(sid);
+    if (!m) this.lastSpoke.set(sid, (m = new Map()));
     m.set(pane, t);
+    let sm = this.sent.get(pane);
+    if (!sm) this.sent.set(pane, (sm = new Map()));
+    sm.set(sid, f.session);
     pane.conn.send({ v: 1, type: "ack", id: f.id });
     return true;
+  }
+
+  /** Exact id first, else a unique case-insensitive name match. Null = unknown. */
+  private async resolveSession(ref: string): Promise<string | "ambiguous" | null> {
+    if (!this.deps.sessionExists || await this.deps.sessionExists(ref)) return ref;
+    const aliases = (await this.deps.sessionAliases?.()) ?? [];
+    const want = ref.trim().toLowerCase();
+    if (!want) return null;
+    for (const field of [0, 1]) { // paiName first, then tabTitle
+      const ids = new Set(aliases.filter((a) => (a.names[field] ?? "").trim().toLowerCase() === want).map((a) => a.id));
+      if (ids.size > 1) return "ambiguous";
+      if (ids.size === 1) return [...ids][0];
+    }
+    return null;
   }
 
   private targets(sessionId: string): Pane[] {
@@ -101,7 +122,7 @@ export class AppChannel {
   reply(sessionId: string, text: string, inReplyTo?: string): number {
     let n = 0;
     for (const p of this.targets(sessionId)) {
-      try { p.conn.send({ v: 1, type: "reply", session: sessionId, text, ...(inReplyTo && { inReplyTo }) }); n++; } catch { /* dead conn */ }
+      try { p.conn.send({ v: 1, type: "reply", session: this.sent.get(p)?.get(sessionId) ?? sessionId, text, ...(inReplyTo && { inReplyTo }) }); n++; } catch { /* dead conn */ }
     }
     return n;
   }
