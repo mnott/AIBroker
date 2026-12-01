@@ -38,7 +38,6 @@ import type { CommandContext } from "./command-context.js";
 import { WatcherClient } from "../ipc/client.js";
 import { fileURLToPath } from "node:url";
 import { AibpBridge } from "../aibp/bridge.js";
-import { getAppChannel } from "../adapters/appchannel/server.js";
 import { findClaudeSession } from "../adapters/iterm/core.js";
 import { reassertPersistentTitles } from "../adapters/iterm/sessions.js";
 import { getPersistentSessionName, ITERM_UUID_KEY, pruneSessionNames, setHolderLivenessProbe } from "../core/persistence.js";
@@ -181,7 +180,6 @@ export async function startDaemon(options?: {
         const p = aibpMsg.payload as { content: string };
         // direct=true: explicit pailot_send replies bypass session gate
         await broadcastText(p.content, sessionId, true);
-        if (sessionId) { try { getAppChannel().reply(sessionId, p.content); } catch { /* best effort */ } }
         break;
       }
       case "VOICE": {
@@ -731,7 +729,8 @@ export async function startDaemon(options?: {
   startMqttBroker(getVersion()).catch((err) => log(`[MQTT] not started: ${err instanceof Error ? err.message : err}`));
   try {
     (await import("../adapters/appchannel/server.js")).startAppChannelServer({
-      deliver: (sessionId, text) => { aibpBridge.routeFromMobile(sessionId, text); },
+      // Own ingress route: type straight into the session (as `aibroker send` does), no [PAILot] tag.
+      deliver: async (sessionId, text) => { if (!(await typeIntoSession(sessionId, text))) throw new Error("session not reachable"); },
       // Same live enumeration aibroker_sessions uses, not only the manager cache
       // (which lacks live tabs until they have been active).
       sessionExists: async (id) => manager.knownSessions().some((x) => x.backendSessionId === id)

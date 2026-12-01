@@ -44,7 +44,7 @@ Every `message` names its `session` explicitly. The pane remembers its session; 
 
 ## Replies
 
-When a session answers (`pailot_send` or the AIBP text path), `AppChannel.reply(session, text)` sends a `reply` frame to every pane that has talked to that session in the last 30 min. With no such pane the reply is dropped. A pane limit of 30 messages/min applies (`rate_limited`).
+Inbound pane messages are typed into the session as `[<App>] text` / `[<App>:doc …] text` (no `[PAILot]` tag; same path as `aibroker send`). The session answers with the MCP tool `app_send(app, message, session?)`, which calls `AppChannel.reply(session, text, undefined, app)` and returns the pane count (0 -> error "no pane of <app> is listening"). `pailot_send` no longer echoes to panes. `reply` sends a `reply` frame to every pane that has talked to that session in the last 30 min. With no such pane the reply is dropped. A pane limit of 30 messages/min applies (`rate_limited`).
 
 ## Confirm flow
 
