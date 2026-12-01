@@ -31,6 +31,7 @@ import { execSync } from "node:child_process";
 import { runItermJxa } from "../adapters/iterm/core.js";
 import { SKILLS, readSkill } from "./skills.js";
 import { missingIssueLink } from "./issue-links.js";
+import { appendChat, loadVaults, vaultPath } from "../daemon/obsidian-chat.js";
 import { publishOta } from "../ota/publish.js";
 import { realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -226,6 +227,7 @@ const server = new McpServer(
       "",
       "- No prefix = terminal: reply in the terminal only, never call a send/tts tool.",
       "- Prefixed = channel: reply with the tool for that prefix. `[Whazaa]` `whatsapp_send`, `[Telex]` `telegram_send`, `[PAILot]` `pailot_send`; `:voice` variants use the matching `_tts` tool, never `_send`.",
+      "- `[Obsidian:<vault>]` `obsidian_send(vault=<vault>, message=...)` — reply into the Obsidian pane ONLY for messages carrying that prefix; never for terminal, meeting or call traffic.",
       "- `[Session:NAME]`: reply via `aibroker_send_to_session(target=NAME, message=...)`.",
       "- `[Task]` is a work order (close with `pai task done <id>`); `[Task:comment]` is a correction; `[Keepalive]` needs no tools.",
       "- Never open a blocking interactive prompt for a channel message; decide it or ask on the source channel.",
@@ -1377,6 +1379,21 @@ server.tool(
     try {
       const sessionId = getSessionId();
       await hub.call_raw("pailot_send", { text: message, sessionId });
+      return ok("Sent.");
+    } catch (e) { return err(e); }
+  },
+);
+
+server.tool(
+  "obsidian_send",
+  "Reply into an Obsidian side pane. ONLY use when the user's message started with [Obsidian:<vault>]; vault = the name from that prefix.",
+  {
+    vault: z.string().min(1).describe("Vault name from the [Obsidian:<vault>] prefix"),
+    message: z.string().min(1).describe("Reply text"),
+  },
+  async ({ vault, message }) => {
+    try {
+      appendChat(vaultPath(vault, loadVaults()), "session", message);
       return ok("Sent.");
     } catch (e) { return err(e); }
   },

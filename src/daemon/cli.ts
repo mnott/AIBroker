@@ -46,7 +46,8 @@ function printCommandList(): void {
   console.log("  launch <dir|proj>  Open a Claude session there [--name N]: tmux window or iTerm tab");
   console.log("  send <name> <text> Type a message into a session, by name");
   console.log("  broadcast <text>   Shout to every other live Claude session (--ask [--deadline 2m] [--default-ok]); reply/status subcommands");
-  console.log("  mail send          Guarded reply from a mail-ingress mailbox (--mailbox --to --subject --body-file [--in-reply-to])");
+  console.log("  obsidian ask       Ask a session from an Obsidian pane (--vault V --session S [--text-file F]); logs to <vault>/_chat");
+  console.log("  mail send        Guarded reply from a mail-ingress mailbox (--mailbox --to --subject --body-file [--in-reply-to])");
   console.log("  mailbox wait       Block until this session's mailbox has a message (background wake-up; --timeout <s>, --heartbeat <s>, exit 2 on timeout; --follow streams one line per message and never exits — run it under the Monitor tool)");
   console.log("  ping               Quick heartbeat check");
   console.log("  setup              Install service, MCP entry, hooks, env (--no-service --no-mcp --no-hooks --no-tts --yes --dry-run --force --tts-langs <list> --tts-voice-<lang> <name>)");
@@ -116,6 +117,13 @@ if (helpRequested && command !== undefined && command !== "help" && command !== 
       "Open a Claude session (tmux window / iTerm tab). Attaches when it is already running.",
     ],
     send: ["Usage: aibroker send <name> <text>", "", "Type a message into a session, by name."],
+    obsidian: [
+      "Usage: aibroker obsidian ask --vault <name> --session <name> [--text-file <file>]",
+      "",
+      "Log the question to <vault>/_chat/<date>.md and type it into the session as",
+      "[Obsidian:<vault>] <text> (stdin when no --text-file). Vaults are listed under",
+      "obsidian.vaults in ~/.aibroker/config.json. The session replies with obsidian_send.",
+    ],
     broadcast: [
       "Usage: aibroker broadcast \"<text>\" [--ask] [--deadline <2m|90s|1h>] [--default-ok]",
       "       aibroker broadcast reply <id> ok|hold [\"<short reason>\"]",
@@ -366,6 +374,12 @@ switch (command) {
     break;
   }
 
+  case "obsidian": {
+    const { runObsidian } = await import("./obsidian-chat.js");
+    await runObsidian(rest);
+    break;
+  }
+
   case "broadcast": {
     const { runBroadcast } = await import("./broadcast-cli.js");
     await runBroadcast(rest);
@@ -601,6 +615,6 @@ switch (command) {
 
   default:
     console.error(`Unknown command: ${command}`);
-    console.error("Usage: aibroker [start|status|stop|restart|launch|send|broadcast|ping|setup|doctor|uninstall|create-adapter|ota|sessions|dispatch|ask|audit|inbound|issue|agentish|help]");
+    console.error("Usage: aibroker [start|status|stop|restart|launch|send|broadcast|obsidian|ping|setup|doctor|uninstall|create-adapter|ota|sessions|dispatch|ask|audit|inbound|issue|agentish|help]");
     process.exit(1);
 }
