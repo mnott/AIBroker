@@ -15,7 +15,7 @@
  */
 import { peekSessionMailbox } from "../core/state.js";
 import { readSessionContentAsync } from "./session-content.js";
-import { promptUnsentText } from "./manage.js";
+import { promptUnsentText, isSupervisedSession } from "./manage.js";
 import { audit } from "./audit.js";
 import type { AckResult } from "./sessions.js";
 import { readFileSync } from "node:fs";
@@ -61,6 +61,8 @@ export interface GuardDeps {
   /** Clear the input line (ctrl-U). */
   clear(sessionId: string): Promise<unknown>;
   mode(): PointerGuardMode;
+  /** True for a managed session with a standing objective: the hub has control, so input-line text never holds a pointer. */
+  supervised?(sessionId: string): boolean;
   mailboxSize(sessionId: string): number;
   now(): number;
   sleep(ms: number): Promise<void>;
@@ -82,6 +84,7 @@ export const realGuardDeps: GuardDeps = {
     return sendControlU(id);
   },
   mode: () => loadPointerGuardMode(),
+  supervised: (id) => isSupervisedSession(id),
   mailboxSize: (id) => peekSessionMailbox(id).length,
   now: () => Date.now(),
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
@@ -178,9 +181,10 @@ export async function typeWhenInputEmpty(
   }
   // Operator decision 2026-11-18: held text does not stop a pointer. An unreadable
   // pane (nothing to judge) and mode "hold" keep the old behaviour below.
-  if (st.state === "held" && deps.mode() === "send") {
+  const supervised = st.state === "held" && (deps.supervised?.(sessionId) ?? false);
+  if (st.state === "held" && (deps.mode() === "send" || supervised)) {
     const stale = isStalePointer(st.text);
-    if (stale) await deps.clear(sessionId);
+    if (stale || supervised) await deps.clear(sessionId);
     const ack = await deps.type(sessionId, text);
     deps.audit({
       action: "send", actor: "pointer-guard", target: sessionId, outcome: "delivered",

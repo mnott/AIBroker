@@ -46,7 +46,10 @@ test("marker absent before until, empty input: re-arm now with the reason", asyn
 });
 
 test("not re-armed over typed input, when paused, after until, or with the marker up", async () => {
-  assert.notEqual(M.reasonToArm(entry(), pane("half a sentence", false), NOW), M.GOAL_GONE_REASON);
+  // A supervised session (standing objective) has the hub in control: text on the line is a suggestion, arm clears it.
+  assert.equal(M.reasonToArm(entry(), pane("half a sentence", false), NOW), M.GOAL_GONE_REASON);
+  // An unmanaged entry (no objective) keeps the hold.
+  assert.notEqual(M.reasonToArm(entry({ objective: "" }), pane("half a sentence", false), NOW), M.GOAL_GONE_REASON);
   assert.equal(M.reasonToArm(entry({ paused: true }), pane("", false), NOW), null);
   assert.notEqual(M.reasonToArm(entry(), pane("", false), UNTIL + 1), M.GOAL_GONE_REASON);
   assert.equal(M.reasonToArm(entry(), pane("", true), NOW), null);

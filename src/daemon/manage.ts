@@ -1521,6 +1521,59 @@ export function promptUnsentText(content: string): string | null {
   return null;
 }
 
+/**
+ * "The hub has control": a managed session with a standing objective. Text on
+ * its input line is, nearly always, Claude Code's own suggested next prompt
+ * (ghost text), not something the operator typed — so it never holds the arm,
+ * the nudge or the API retry. The line is cleared (Ctrl-U) and then typed over.
+ * Unmanaged sessions keep the hold.
+ */
+export function hubHasControl(m: Pick<ManagedSession, "objective">): boolean {
+  return !!m.objective?.trim();
+}
+
+/** True when `sessionId` is a managed session with a standing objective (the hub has control). */
+export function isSupervisedSession(sessionId: string): boolean {
+  const m = state[sessionId];
+  return !!m && hubHasControl(m);
+}
+
+/** Supervised typing: clear a non-empty input line with Ctrl-U (audited, first 80 chars), then type. */
+export async function typeOverInputLine(
+  m: ManagedSession,
+  text: string,
+  deps: {
+    readLine: () => Promise<string | null>;
+    ctrlU: () => unknown;
+    type: (sessionId: string, text: string) => unknown;
+    sleep: (ms: number) => Promise<void>;
+  },
+  what = "typing",
+): Promise<boolean> {
+  const onLine = await deps.readLine();
+  if (onLine) {
+    note(m, `${what}: typed over input-line text "${onLine.slice(0, 80)}" (${onLine.length} chars) after Ctrl-U`);
+    await deps.ctrlU();
+    await deps.sleep(300);
+    const left = await deps.readLine();
+    if (left) {
+      note(m, `${what}: input line still holds "${left.slice(0, 80)}" after Ctrl-U — not typing`);
+      return false;
+    }
+  }
+  await deps.type(m.sessionId, text);
+  return true;
+}
+
+function realTypeOverDeps(m: ManagedSession) {
+  return {
+    readLine: async () => promptUnsentText(await readPaneAsync(m.sessionId, { fresh: true })),
+    ctrlU: () => sendControlU(m.sessionId),
+    type: (id: string, t: string) => typeIntoSession(id, t),
+    sleep,
+  };
+}
+
 export function promptHasUnsentText(content: string): boolean {
   return promptUnsentText(content) !== null;
 }
@@ -1550,9 +1603,9 @@ const QUEUED_HINT_RE = /❯\s*press up to edit/i;
  * for up to an hour. This looks at the pane instead: quiet long enough,
  * nothing typed, nothing spinning.
  */
-export function paneLooksIdle(paneText: string, quietMs: number, floorMs = PANE_IDLE_FLOOR_MS): boolean {
+export function paneLooksIdle(paneText: string, quietMs: number, floorMs = PANE_IDLE_FLOOR_MS, supervised = false): boolean {
   if (quietMs < floorMs) return false;
-  if (promptUnsentText(paneText) !== null) return false;
+  if (!supervised && promptUnsentText(paneText) !== null) return false;
 
   const lastLines = paneText.split("\n").slice(-8).join("\n");
   if (QUEUED_HINT_RE.test(lastLines)) return false;
@@ -3041,10 +3094,10 @@ export function parseEveryMin(v: string | number | undefined): number | null {
 }
 
 /** When the next nudge (with `every`) or the ~46-50 min lapse re-arm falls due. */
-export function nextDueAt(m: ManagedSession): number | null {
+export function nextDueAt(m: ManagedSession, lastReplyAt: number | null = null): number | null {
   if (m.paused) return null;
   if (m.nudgeEveryMin) {
-    return Math.max(m.lastChangeAt, m.lastNudgeAt ?? 0, m.lastRearmAt) + m.nudgeEveryMin * 60_000;
+    return Math.max(m.lastChangeAt, m.lastNudgeAt ?? 0, m.lastRearmAt, lastReplyAt ?? 0) + m.nudgeEveryMin * 60_000;
   }
   return m.lastRearmAt + GOAL_MAX_AGE_MS;
 }
@@ -3056,13 +3109,25 @@ export function nextDueAt(m: ManagedSession): number | null {
  * EMPTY input line — text there is somebody's, same rule as pointer-guard.
  * The caller has already ruled out a busy session.
  */
-export function nudgeDue(m: ManagedSession, content: string, now: number): boolean {
+export function nudgeDue(m: ManagedSession, content: string, now: number, lastReplyAt: number | null = null): boolean {
   if (!m.nudgeEveryMin || m.paused || shiftOver(m, now)) return false;
   if (!GOAL_ACTIVE.test(content)) return false;
-  if (promptUnsentText(content) !== null) return false;
+  if (!hubHasControl(m) && promptUnsentText(content) !== null) return false;
   if (QUEUED_HINT_RE.test(content.split("\n").slice(-8).join("\n"))) return false;
-  const due = nextDueAt(m);
+  const due = nextDueAt(m, lastReplyAt);
   return due !== null && now >= due;
+}
+
+/**
+ * Cooldown for the "turn ended with nothing running" nudge. A session with a
+ * brief interval (`every`) is nudged on THAT interval, counted from its last
+ * reply / change / nudge / arm; only a session without one keeps the 3-minute
+ * cooldown. (2026-12-05: PAI, 45-min brief, was nudged every 3 min because
+ * this branch ignored the interval.)
+ */
+export function stopNudgeDue(m: ManagedSession, now: number, lastReplyAt: number | null): boolean {
+  if (m.nudgeEveryMin) return now >= (nextDueAt(m, lastReplyAt) ?? Infinity);
+  return now - (m.lastNudgeAt ?? 0) >= STOP_NUDGE_COOLDOWN_MS;
 }
 
 export const NUDGE_TEXT = "Continue working toward your standing goal.";
@@ -3108,12 +3173,20 @@ export function apiRetryNudge(
   content: string,
   now: number,
   type: (sessionId: string, text: string) => unknown = typeIntoSession,
+  ctrlU: (sessionId: string) => unknown = sendControlU,
 ): boolean {
   if (m.paused || shiftOver(m, now)) return false;
   if (!API_RETRY.test(content)) return false;
-  if (promptUnsentText(content) !== null) return false;
+  const onLine = promptUnsentText(content);
+  if (onLine !== null && !hubHasControl(m)) return false;
   if (now - (m.lastApiRetryAt ?? 0) < API_RETRY_EVERY_MS) return false;
-  type(m.sessionId, API_RETRY_TEXT);
+  if (onLine !== null) {
+    note(m, `API retry: typed over input-line text "${onLine.slice(0, 80)}" (${onLine.length} chars) after Ctrl-U`);
+    // Same transport, sent in order: the Ctrl-U keystroke goes out before the typed line.
+    void Promise.resolve(ctrlU(m.sessionId)).then(() => type(m.sessionId, API_RETRY_TEXT));
+  } else {
+    type(m.sessionId, API_RETRY_TEXT);
+  }
   m.lastApiRetryAt = now;
   if (!m.apiRetryNotedAt || now - m.apiRetryNotedAt >= API_RETRY_NOTE_EVERY_MS) {
     note(m, "API-retry banner on the pane — typed a continue to break the retry wait (1/min while it lasts)");
@@ -3981,9 +4054,10 @@ export function turnStoppedIdle(
   t: { working: boolean | null; lastAt: number | null } | null | undefined,
   paneText: string,
   now: number,
+  supervised = false,
 ): boolean {
   if (!t || t.working !== false || t.lastAt === null || now - t.lastAt < STOP_SETTLE_MS) return false;
-  if (promptUnsentText(paneText) !== null) return false;
+  if (!supervised && promptUnsentText(paneText) !== null) return false;
   const last = paneText.split("\n").slice(-LIVE_REGION_LINES).join("\n");
   return !QUEUED_HINT_RE.test(last) && !SPINNER_RE.test(last) && !BACKGROUND_RUNNING_RE.test(last);
 }
@@ -4346,7 +4420,7 @@ export function reasonToArm(m: ManagedSession, content: string, now: number): st
   // The goal was cleared (the session's own doing, or the evaluator's) while the
   // operator's stretch is still running: no lapse timer, re-arm on this tick.
   // Paused is the operator's; an occupied input line is never typed over.
-  if (!marker && m.shift && m.shift.until > now && promptUnsentText(content) === null) return GOAL_GONE_REASON;
+  if (!marker && m.shift && m.shift.until > now && (hubHasControl(m) || promptUnsentText(content) === null)) return GOAL_GONE_REASON;
 
   if (!marker && quietFor > NO_GOAL_GRACE_MS) return `no goal armed (idle ${Math.round(quietFor / 1000)}s)`;
 
@@ -4558,7 +4632,7 @@ async function tick(now = Date.now()): Promise<void> {
     }
     // A turn that ended with nothing running is a stop, not work: the 2-minute
     // "recent transcript" window must not hide it.
-    const stopped = turnStoppedIdle(tickTranscript, content, now);
+    const stopped = turnStoppedIdle(tickTranscript, content, now, hubHasControl(m));
     const working = !stopped && sessionIsWorking(tickTranscript, now);
     const tickUsed = tickTranscript?.contextK ?? null;
     const tickCwd = tickPid ? sessionProjectCwd(tickPid, tickUuid) : null;
@@ -5244,7 +5318,8 @@ async function tick(now = Date.now()): Promise<void> {
      * input line goes out now, idle or not — only never over unsent text, which
      * `arm()` itself enforces via promptUnsentText.
      */
-    const forcedArm = m.lastRearmAt === 0 && !m.paused && !shiftOver(m, now) && promptUnsentText(content) === null;
+    const forcedArm = m.lastRearmAt === 0 && !m.paused && !shiftOver(m, now) && (hubHasControl(m) || promptUnsentText(content) === null)
+      && !(m.queuedArmAt && now - m.queuedArmAt < QUEUED_ARM_WAIT_MS);
     if (forcedArm) {
       const queued = await tryExclusive(arming, m.sessionId, () => arm(m, FORCED_ARM_REASON));
       if (queued === undefined || queued === "untyped") {
@@ -5260,7 +5335,7 @@ async function tick(now = Date.now()): Promise<void> {
       continue;
     }
 
-    const queuedReason = busyGoalGoneReason(m, content, now, working && !paneLooksIdle(content, now - m.lastChangeAt));
+    const queuedReason = busyGoalGoneReason(m, content, now, working && !paneLooksIdle(content, now - m.lastChangeAt, PANE_IDLE_FLOOR_MS, hubHasControl(m)));
     if (queuedReason && now - m.lastRearmAt >= REARM_COOLDOWN_MS) {
       // Pending whether or not the read-back saw it land: a queued line is invisible until the turn ends.
       m.queuedArmAt = now;
@@ -5326,7 +5401,7 @@ async function tick(now = Date.now()): Promise<void> {
     // an arming can never see it land. Logged at most once every 5 minutes
     // (the skip itself runs every tick regardless) so a session in a long
     // turn does not fill its own history with the same line.
-    if (working && !paneLooksIdle(content, now - m.lastChangeAt)) {
+    if (working && !paneLooksIdle(content, now - m.lastChangeAt, PANE_IDLE_FLOOR_MS, hubHasControl(m))) {
       if (!m.busyNotedAt || now - m.busyNotedAt >= 5 * 60_000) {
         note(
           m,
@@ -5363,9 +5438,9 @@ async function tick(now = Date.now()): Promise<void> {
     if (stopped && !m.paused && !over && (!reason || reason.startsWith("no goal armed")) && !GOAL_ACTIVE.test(content)) {
       reason = STOPPED_REASON;
     }
-    if (!reason && stopped && !m.paused && !over && now - (m.lastNudgeAt ?? 0) >= STOP_NUDGE_COOLDOWN_MS) {
-      // Marker still up but the turn ended on nothing: nudge now, not at the lapse timer.
-      await typeIntoSession(m.sessionId, NUDGE_TEXT);
+    if (!reason && stopped && !m.paused && !over && stopNudgeDue(m, now, tickTranscript?.lastAt ?? null)) {
+      // Marker still up but the turn ended on nothing: nudge (on the brief's interval when it has one), not at the lapse timer.
+      if (!await typeOverInputLine(m, NUDGE_TEXT, realTypeOverDeps(m), "nudge")) continue;
       m.lastNudgeAt = now;
       note(m, `${STOPPED_REASON.replace("re-arming", "nudged to continue")}`);
       dirty = true;
@@ -5373,8 +5448,8 @@ async function tick(now = Date.now()): Promise<void> {
     }
     if (!reason) {
       // Idle at an empty prompt past the `every` interval: a short nudge, not the full goal.
-      if (nudgeDue(m, content, now)) {
-        await typeIntoSession(m.sessionId, NUDGE_TEXT);
+      if (nudgeDue(m, content, now, tickTranscript?.lastAt ?? null)) {
+        if (!await typeOverInputLine(m, NUDGE_TEXT, realTypeOverDeps(m), "nudge")) continue;
         m.lastNudgeAt = now;
         note(m, `idle ${m.nudgeEveryMin}+ min at an empty prompt — nudged to continue`);
         dirty = true;
