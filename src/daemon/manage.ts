@@ -25,6 +25,7 @@ import { execFileSync } from "node:child_process";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { log } from "../core/log.js";
+import { setLagPhase } from "../core/event-loop-lag.js";
 import { timeCall } from "../core/call-timing.js";
 import { readSessionContent, readSessionContentAsync } from "./session-content.js";
 import { typeIntoSession, pasteTextIntoSession, sendControlU, sendStrongClear, sendBackspaces, sendEnterKey, escapeInputMode, wasLastEnumerationReliable } from "../transport/sync-facade.js";
@@ -1041,7 +1042,7 @@ export function measuredCompactK(
 ): { k: number; events: { at: string; preTokens: number }[] } | undefined {
   const events: { at: string; preTokens: number }[] = [];
   for (const line of lines) {
-    if (!line.trim()) continue;
+    if (!line.includes("compact_boundary")) continue;
     try {
       const j = JSON.parse(line);
       if (j.type === "system" && j.subtype === "compact_boundary" && j.compactMetadata?.trigger === "auto" && typeof j.compactMetadata?.preTokens === "number") {
@@ -2112,8 +2113,7 @@ export function sessionProjectCwd(
   const file = uuid ? sessionTranscriptFile(uuid, root) : null;
   if (file) {
     try {
-      const tail = execFileSync("/usr/bin/tail", ["-n", "200", file], { encoding: "utf8", timeout: 4_000, maxBuffer: 8 * 1024 * 1024 });
-      const lines = tail.split("\n");
+      const lines = readTailLines(file, 200);
       for (let i = lines.length - 1; i >= 0; i--) {
         try {
           const cwd = JSON.parse(lines[i]).cwd;
@@ -2248,11 +2248,7 @@ export function liveTranscriptTail(dir: string): { file: string; raw: string } |
     .sort((a, b) => b.m - a.m)
     .slice(0, 5);
   for (const { f } of files) {
-    const raw = execFileSync("/usr/bin/tail", ["-n", "200", join(dir, f)], {
-      encoding: "utf8",
-      timeout: 4_000,
-      maxBuffer: 8 * 1024 * 1024,
-    });
+    const raw = readTailLines(join(dir, f), 200).join("\n");
     let at = -1;
     for (const line of raw.split("\n")) {
       try {
@@ -2280,7 +2276,7 @@ function transcriptReading(claudePid: string, uuid?: string): {
     let raw: string;
     let file: string;
     if (byId) {
-      raw = execFileSync("/usr/bin/tail", ["-n", "200", byId], { encoding: "utf8", timeout: 4_000, maxBuffer: 8 * 1024 * 1024 });
+      raw = readTailLines(byId, 200).join("\n");
       file = byId;
     } else {
       const dir = projectTranscriptDir(claudePid);
@@ -2393,6 +2389,33 @@ export function transcriptModel(lines: string[]): string | undefined {
 }
 
 /**
+ * The last `n` lines of a file via ONE bounded backwards read (at most
+ * `maxBytes`), never the whole file and never a child process. Transcripts
+ * reach 100 MB; `tail -n 200` on lines of MB each (tool results) handed the
+ * event loop tens of MB to split and parse and blocked it for seconds. The
+ * first line of a window that does not start at byte 0 is partial and dropped.
+ */
+export function readTailLines(file: string, n: number, maxBytes = 2 * 1024 * 1024): string[] {
+  const fd = openSync(file, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const start = Math.max(0, size - maxBytes);
+    const buf = Buffer.alloc(size - start);
+    let got = 0;
+    while (got < buf.length) {
+      const r = readSync(fd, buf, got, buf.length - got, start + got);
+      if (r <= 0) break;
+      got += r;
+    }
+    const lines = buf.subarray(0, got).toString("utf8").split("\n");
+    if (start > 0) lines.shift();
+    return lines.slice(-n);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * One transcript's auto-compactions plus its model (read from the transcript
  * metadata). Reads a tail of the file, cached by mtime.
  */
@@ -2408,12 +2431,7 @@ function transcriptCompaction(file: string): TranscriptCompaction | undefined {
 
   let lines: string[] = [];
   try {
-    const raw = execFileSync("/usr/bin/tail", ["-n", "500", file], {
-      encoding: "utf8",
-      timeout: 4_000,
-      maxBuffer: 8 * 1024 * 1024,
-    });
-    lines = raw.split("\n");
+    lines = readTailLines(file, 500, 8 * 1024 * 1024);
   } catch { /* file raced a delete, or tail refused */ }
   const result = { measured: measuredCompactK(lines), model: transcriptModel(lines) };
   measuredCompactCache.set(file, { mtime, result });
@@ -4506,6 +4524,7 @@ async function answerBlockingDialogs(): Promise<void> {
 }
 
 async function tick(now = Date.now()): Promise<void> {
+  setLagPhase("manage:tick");
   let dirty = false;
   beat();
 
@@ -4622,7 +4641,9 @@ async function tick(now = Date.now()): Promise<void> {
     const tickPid = tickProc?.pid ?? null;
     const tickUuid = tickProc?.uuid ?? (tickTty ? liveSnaps.find((s) => s.id === m.sessionId)?.attachUuid : undefined);
     if (tickPid) await primeProcessCwd(tickPid);
+    setLagPhase(`manage:${m.name}:transcript`);
     const tickTranscript = tickPid ? transcriptReading(tickPid, tickUuid) : null;
+    setLagPhase(`manage:${m.name}:decide`);
     // The ceiling check reads the goal's history from this file (see
     // ceilingReason); recorded here so it is resolved once per tick with the
     // rest of the process lookups rather than again at arm-decision time.

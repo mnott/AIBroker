@@ -23,6 +23,16 @@ export const EVENT_LOOP_LAG_THRESHOLD_MS = 1_000;
 const CHECK_INTERVAL_MS = 1_000;
 
 let started = false;
+let phase = "idle";
+
+/**
+ * Name the stretch of synchronous work about to run (e.g. "manage:PAI:transcript").
+ * A block is reported with the LAST phase set before the loop came back, so the
+ * next regression names its own culprit. Cheap: one string assignment.
+ */
+export function setLagPhase(name: string): void {
+  phase = name;
+}
 
 /**
  * Start watching (once per process). Returns the reset function for tests and
@@ -47,7 +57,7 @@ export function startLagMonitor(
     // every second it recurs.
     const maxMs = histogram.max / 1e6;
     if (maxMs > thresholdMs && maxMs > prevMax) {
-      log(`event loop blocked ${Math.round(maxMs)} ms — timers, IPC and MQTT keep-alives stalled for that long`);
+      log(`event loop blocked ${Math.round(maxMs)} ms — timers, IPC and MQTT keep-alives stalled for that long (last phase: ${phase})`);
     }
     prevMax = maxMs;
   }, intervalMs);
