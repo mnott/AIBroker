@@ -461,6 +461,22 @@ Launch a PAI project in a new iTerm2 tab running Claude Code.
 
 These handlers power cross-session coordination. See [sessions.md](./sessions.md) for the full workflow.
 
+#### `pane_open`
+
+Open a pane next to an iTerm2 session and run a command in it (runs inside the daemon, whose osascript can reach iTerm).
+
+```json
+// Request params
+{ "hostSession": "w0t0p0:ABC-123", "label": "worker: build", "cwd": "/path", "command": "pai worker follow x",
+  "split": "vertical", "profile": "Default", "targetSession": "DEF-456", "dir": "v" }
+// split: "vertical" | "tab". hostSession (bare uuid or w0t0p0:uuid), command, split, label are required in practice.
+// targetSession splits that session instead of the host; dir "h" stacks instead of side-by-side.
+
+// Response
+{ "ok": true, "result": { "sessionId": "NEW-UUID", "tty": "/dev/ttys012" } }
+// Failure: { "ok": false, "error": "<osascript/iTerm message>" }
+```
+
 #### `session_content`
 
 Read raw terminal output from one or all Claude Code sessions. The `changed` flag tells callers whether to re-parse or use the cached summary.
