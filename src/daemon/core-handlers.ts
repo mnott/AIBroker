@@ -35,6 +35,7 @@ import { splitIntoChunks } from "../adapters/kokoro/media.js";
 import { stripMarkdown } from "../core/markdown.js";
 import { listPaiProjects, findPaiProject, launchPaiProject } from "./pai-projects.js";
 import { readSessionContent, readAllSessionContent } from "./session-content.js";
+import { paneOpen } from "../adapters/iterm/pane-open.js";
 import { typeWhenInputEmpty } from "./pointer-guard.js";
 import { deliveryFor } from "./ingress.js";
 import { isGroupJid, decideTranscribe, subscribeGroup, unsubscribeGroup, listSubscriptions, routeInbound, deliverExternalToOwner, type InboundWhatsApp } from "./whatsapp-external.js";
@@ -1085,6 +1086,16 @@ export function registerCoreHandlers(
    * If omitted, reads all sessions. Returns raw content + busy/idle flag
    * + whether content has changed since last probe (via content hash).
    */
+  /**
+   * pane_open — open a split/tab pane in iTerm2 running a command, for callers
+   * (daemon-hosted Claude sessions) whose own osascript cannot reach iTerm.
+   * Returns {sessionId, tty} of the new pane, or the real osascript error.
+   */
+  server.on("pane_open", async (req) => {
+    const r = await paneOpen((req.params ?? {}) as Record<string, unknown>);
+    return r.ok ? { ok: true, result: { sessionId: r.sessionId, tty: r.tty } } : { ok: false, error: r.error };
+  });
+
   server.on("session_content", async (req) => {
     const { sessionId, lines } = req.params as {
       sessionId?: string;
