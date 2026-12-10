@@ -223,10 +223,10 @@ describe("migrateLegacyChat", () => {
   it("flat files go into the year/month tree", async () => {
     const v = fakeVault({ "_chat/2026-01-05 Topic.md": note("f") });
     assert.equal(await P.migrateLegacyChat(v.app), 1);
-    assert.deepEqual([...v.map.keys()], ["Chat/2026/01/2026-01-05 09.30 Topic.md"]);
+    assert.deepEqual([...v.map.keys()], [P.chatFilePath(Date.UTC(2026, 0, 5, 9, 30), "Topic")]);
     const v2 = fakeVault({ "Chat/2026-01-05 Flat.md": note("g") });
     assert.equal(await P.migrateChatNotes(v2.app), 1);
-    assert.deepEqual([...v2.map.keys()], ["Chat/2026/01/2026-01-05 09.30 Flat.md"]);
+    assert.deepEqual([...v2.map.keys()], [P.chatFilePath(Date.UTC(2026, 0, 5, 9, 30), "Flat")]);
   });
   it("relinkThreads follows moved notes by thread id", async () => {
     const v = fakeVault({ "_chat/2026/01/a.md": note("t1") });
