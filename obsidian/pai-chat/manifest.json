@@ -1,9 +1,0 @@
-{
-  "id": "pai-chat",
-  "name": "PAI Chat",
-  "version": "0.1.0",
-  "minAppVersion": "1.4.0",
-  "description": "Chat with PAI sessions through the AIBroker app channel, with a session picker and presenting/private modes.",
-  "author": "PAI",
-  "isDesktopOnly": true
-}
