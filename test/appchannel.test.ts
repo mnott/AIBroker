@@ -5,6 +5,7 @@ import { WebSocketServer } from "ws";
 import type { AddressInfo } from "node:net";
 import { parseClientFrame, formatChannelPrefix, formatInbound, type HubFrame } from "../src/adapters/appchannel/protocol.js";
 import { AppChannel } from "../src/adapters/appchannel/channel.js";
+import { paneReplyText } from "../src/adapters/appchannel/pane-reply.js";
 import { attachAppChannel, parseTokens } from "../src/adapters/appchannel/server.js";
 import { AppChannelClient } from "../src/adapters/appchannel/client.js";
 import { deliveryFor } from "../src/daemon/ingress.js";
@@ -312,5 +313,57 @@ describe("own ingress route", () => {
       const src = readFileSync(f, "utf8");
       assert.ok(!/getAppChannel\(\)\.reply\(sessionId, (text!|p\.content)\)/.test(src), f);
     }
+  });
+});
+
+describe("sessions frame", () => {
+  it("parse accepts sessions", () => {
+    assert.deepEqual(parseClientFrame(JSON.stringify({ v: 1, type: "sessions" })), { ok: true, frame: { v: 1, type: "sessions" } });
+    assert.equal(parseClientFrame(JSON.stringify({ v: 2, type: "sessions" })).ok, false);
+  });
+  it("handleSessions lists, empty without dep, error on failure", async () => {
+    const list = [{ id: "a", name: "Alpha", kind: "claude-code" }, { id: "b", name: "b" }];
+    const mkc = (listSessions?: any) => new AppChannel({ deliver: () => undefined, listSessions }, { tokens: { CaseLeaf: ["secret"] } });
+    let c = conn(); let ch = mkc(async () => list);
+    await ch.handleSessions(ch.registerPane(c, hello)!);
+    assert.deepEqual(c.sent.at(-1), { v: 1, type: "sessions", sessions: list });
+    c = conn(); ch = mkc();
+    await ch.handleSessions(ch.registerPane(c, hello)!);
+    assert.deepEqual(c.sent.at(-1), { v: 1, type: "sessions", sessions: [] });
+    c = conn(); ch = mkc(() => { throw new Error("boom"); });
+    await ch.handleSessions(ch.registerPane(c, hello)!);
+    match(c.sent.at(-1), { type: "error", code: "sessions_failed" });
+  });
+  it("over the wire: sessions request -> response", async () => {
+    const ch = new AppChannel({ deliver: () => undefined, listSessions: () => [{ id: "a", name: "Alpha" }] }, { tokens: { CaseLeaf: ["secret"] } });
+    const wss = new WebSocketServer({ port: 0, host: "127.0.0.1", path: "/appchannel" });
+    attachAppChannel(wss, ch);
+    await new Promise<void>((r) => wss.on("listening", () => r()));
+    const { default: WS } = await import("ws");
+    const ws = new WS(`ws://127.0.0.1:${(wss.address() as AddressInfo).port}/appchannel`);
+    const got = new Promise<any>((r) => ws.on("message", (d) => { const f = JSON.parse(d.toString()); if (f.type === "sessions") r(f); }));
+    ws.on("open", () => { ws.send(JSON.stringify(hello)); ws.send(JSON.stringify({ v: 1, type: "sessions" })); });
+    try { assert.deepEqual(await got, { v: 1, type: "sessions", sessions: [{ id: "a", name: "Alpha" }] }); }
+    finally { ws.close(); wss.close(); }
+  });
+});
+
+describe("pane reply", () => {
+  it("helper text, progress form, empty rejection", () => {
+    assert.equal(paneReplyText("My Chat", "done"), "[Chat: My Chat] done");
+    assert.equal(paneReplyText("c", "x", { n: 2, m: 5 }), "[Chat: c] ⏳ [2/5] x");
+    assert.throws(() => paneReplyText("", "x"));
+    assert.throws(() => paneReplyText("c", "  "));
+  });
+  it("channel.reply routes by app", async () => {
+    const { ch } = mk();
+    const A = pane(ch), B = pane(ch, conn(), { ...hello, app: "Other", paneId: "p2" });
+    (ch as any).tokens.set("Other", ["secret"]);
+    const B2 = pane(ch, conn(), { ...hello, app: "Other", paneId: "p3" });
+    await ch.handleMessage(A.p, msg("s1")); await ch.handleMessage(B2.p, msg("s1"));
+    assert.equal(ch.reply("s1", paneReplyText("c", "hi"), undefined, "CaseLeaf"), 1);
+    match(A.c.sent.at(-1), { type: "reply", text: "[Chat: c] hi" });
+    assert.equal(ch.reply("s1", "all"), 2);
+    void B;
   });
 });
