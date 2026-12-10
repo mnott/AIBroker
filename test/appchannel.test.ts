@@ -8,6 +8,7 @@ import { AppChannel } from "../src/adapters/appchannel/channel.js";
 import { paneReplyText } from "../src/adapters/appchannel/pane-reply.js";
 import { attachAppChannel, parseTokens } from "../src/adapters/appchannel/server.js";
 import { AppChannelClient } from "../src/adapters/appchannel/client.js";
+import { appChannelSessions } from "../src/core/session-discovery.js";
 import { deliveryFor } from "../src/daemon/ingress.js";
 
 // toMatchObject equivalent: every key in `exp` must match recursively in `act`.
@@ -333,6 +334,18 @@ describe("sessions frame", () => {
     c = conn(); ch = mkc(() => { throw new Error("boom"); });
     await ch.handleSessions(ch.registerPane(c, hello)!);
     match(c.sent.at(-1), { type: "error", code: "sessions_failed" });
+  });
+  it("frame lists only Claude sessions, not plain shells or worker panes", async () => {
+    const snap = (id: string, o: any) => ({ id, name: id, tabTitle: id, paiName: null, atPrompt: true, workerPane: false, ...o });
+    const snaps: any[] = [
+      snap("c1", { paiName: "Capgemini", isClaude: true }),
+      snap("sh", { tabTitle: "top (htop)", atPrompt: false, isClaude: false }),
+      snap("w1", { isClaude: true, workerPane: true }),
+    ];
+    const ch = new AppChannel({ deliver: () => undefined, listSessions: () => appChannelSessions(snaps) }, { tokens: { CaseLeaf: ["secret"] } });
+    const c = conn();
+    await ch.handleSessions(ch.registerPane(c, hello)!);
+    assert.deepEqual(c.sent.at(-1), { v: 1, type: "sessions", sessions: [{ id: "c1", name: "Capgemini" }] });
   });
   it("over the wire: sessions request -> response", async () => {
     const ch = new AppChannel({ deliver: () => undefined, listSessions: () => [{ id: "a", name: "Alpha" }] }, { tokens: { CaseLeaf: ["secret"] } });

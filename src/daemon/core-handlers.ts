@@ -52,7 +52,7 @@ import { audit, noteInbound } from "./audit.js";
 import type { IpcRequest } from "../types/ipc.js";
 import { claimItermSessionName, applyItermVisuals } from "./session-naming.js";
 import { setItermSessionVar, setItermTabName, setItermBadge, revealItermSession } from "../adapters/iterm/sessions.js";
-import { discoverLiveSessions } from "../core/session-discovery.js";
+import { discoverLiveSessions, snapIsClaude } from "../core/session-discovery.js";
 import { log } from "../core/log.js";
 import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -392,7 +392,7 @@ export function registerCoreHandlers(
     };
     const sessions = snapshots.map((s, i) => {
       const paiName = s.paiName;
-      const isClaude = s.isClaude ?? (Boolean(paiName) || !s.atPrompt);
+      const isClaude = snapIsClaude(s);
       const claudeSessionId = isClaude ? claudeIdOf(s) : undefined;
       return {
         index: i + 1,

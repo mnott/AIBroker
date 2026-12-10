@@ -14,7 +14,7 @@ import { randomUUID } from "node:crypto";
 import { setLogPrefix, log } from "../core/log.js";
 import { startLagMonitor } from "../core/event-loop-lag.js";
 import { extForMime } from "../core/mime.js";
-import { discoverLiveSessions, isClaudeRelated } from "../core/session-discovery.js";
+import { discoverLiveSessions, isClaudeRelated, appChannelSessions } from "../core/session-discovery.js";
 import { loadEnvFile } from "../core/env.js";
 import { setAppDir, seedDirNamesFromLegacy } from "../core/persistence.js";
 import { IpcServer } from "../ipc/server.js";
@@ -738,9 +738,7 @@ export async function startDaemon(options?: {
         || (await discoverLiveSessions({ fresh: true })).some((x) => !x.workerPane && x.id === id),
       sessionAliases: async () => (await discoverLiveSessions({ fresh: true }))
         .filter((x) => !x.workerPane).map((x) => ({ id: x.id, names: [x.paiName, x.tabTitle] })),
-      listSessions: async () => (await discoverLiveSessions({ fresh: true }))
-        .filter((x) => !x.workerPane && ((x as { sessionKind?: string }).sessionKind ?? "claude-code") === "claude-code")
-        .map((x) => ({ id: x.id, name: x.paiName || x.tabTitle || x.id })),
+      listSessions: async () => appChannelSessions(await discoverLiveSessions({ fresh: true })),
     });
   } catch (e) { log(`AppChannel: start failed: ${e}`); }
   try { (await import("../adapters/pailot/push-audio-server.js")).startPushAudioServer(); } catch (e) { log(`PushAudio: start failed: ${e}`); }

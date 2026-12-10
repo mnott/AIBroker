@@ -94,6 +94,22 @@ function withPersistentNames(snaps: LiveSession[]): LiveSession[] {
  * a row too many, which a human corrects at a glance; being wrong the other way
  * hides a session that exists, which reads as it not existing at all.
  */
+/**
+ * Does this tab run a Claude Code session? Measured (`isClaude`, from the
+ * process table) first; guessed from name / prompt state only when unmeasured.
+ * Same predicate aibroker_sessions uses for kind "claude" / sessionKind "claude-code".
+ */
+export function snapIsClaude(s: Pick<LiveSession, "isClaude" | "paiName" | "atPrompt">): boolean {
+  return s.isClaude ?? (Boolean(s.paiName) || !s.atPrompt);
+}
+
+/** Sessions an app pane may address: Claude Code sessions only, never worker panes or plain shells. */
+export function appChannelSessions(snaps: LiveSession[]): Array<{ id: string; name: string }> {
+  return snaps
+    .filter((x) => !x.workerPane && snapIsClaude(x))
+    .map((x) => ({ id: x.id, name: x.paiName || x.tabTitle || x.id }));
+}
+
 export function isClaudeRelated(snap: LiveSession): boolean {
   if (snap.workerPane) return false;
   if (snap.paiName) return true;
