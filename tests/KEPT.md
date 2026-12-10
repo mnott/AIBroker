@@ -69,3 +69,4 @@ Tests are governed: a test file stays only with evidence. (a) a real product bug
 | test/manage-alert-routing.test.ts | a | Live 2026-11-29: 50 routine stall-recovery notes pushed to the wrong (active) session via routeToMobile(''). Pins: stall re-arm produces no push; operator alerts route to the managed session id; ALERT_DEDUP kept. |
 | test/mime.test.ts | a | pailot_send_file sent .md as OCTET-STREAM (live 2026-11-29): MIME_MAP lacked .md/.markdown/.yaml/.yml/.log/.html; pins lookupMime for text/document types |
 | test/pane-open.test.ts | a | pane_open verb: fake osascript runner covers split args, tab, uuid strip, error surfacing, validation |
+| test/pai-chat.test.ts | a | PAI Chat plugin: session picker filter by mode, thread-session binding, _chat->Chat migration, rolodex-views state import, reply routing (2026-12-10) |
