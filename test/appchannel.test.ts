@@ -105,6 +105,27 @@ describe("channel", () => {
     assert.deepEqual(deliver.mock.calls.map((c) => c.arguments), [["s1", '[CaseLeaf:doc file="f9" page=2] check this']]);
     assert.deepEqual(c.sent.at(-1), { v: 1, type: "ack", id: "m1" });
   });
+  it("subscribe: pane receives replies without sending, once; unsubscribed pane does not", async () => {
+    const { ch } = mk();
+    const a = pane(ch, conn(), { ...hello, paneId: "a" });
+    const b = pane(ch, conn(), { ...hello, paneId: "b" });
+    assert.equal(ch.reply("s1", "x"), 0);
+    ch.handleSubscribe(a.p, { sessions: ["s1"] });
+    assert.equal(ch.reply("s1", "x"), 1);
+    assert.equal(a.c.sent.filter((f) => f.type === "reply").length, 1);
+    assert.equal(b.c.sent.filter((f) => f.type === "reply").length, 0);
+    await ch.handleMessage(a.p, msg("s1", "hi"));
+    assert.equal(ch.reply("s1", "y"), 1);
+    assert.equal(a.c.sent.filter((f) => f.type === "reply").length, 2);
+    ch.handleSubscribe(a.p, { sessions: ["s2"] });
+    assert.equal(ch.reply("s1", "z"), 1); // still via last-sent
+    ch.unregister(a.p);
+    assert.equal(ch.reply("s2", "z"), 0);
+  });
+  it("subscribe frame parses", () => {
+    match(parseClientFrame(JSON.stringify({ v: 1, type: "subscribe", sessions: ["a"], active: "a" })), { ok: true, frame: { type: "subscribe", sessions: ["a"], active: "a" } });
+    match(parseClientFrame(JSON.stringify({ v: 1, type: "subscribe", sessions: [1] })), { ok: false });
+  });
   it("unknown session errors", async () => {
     const { ch, deliver } = mk();
     const { c, p } = pane(ch);
