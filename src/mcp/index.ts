@@ -225,7 +225,7 @@ const server = new McpServer(
       "FULL GUIDANCE: read the MCP resource `skill://aibroker/routing/SKILL.md` (or fetch the prompt `aibroker-routing`) before replying to any prefixed message. Also served: `skill://aibroker/handover/SKILL.md` (prompt `aibroker-handover`) and `skill://aibroker/setup/SKILL.md` (prompt `aibroker-setup`). Essentials for clients without resource support:",
       "",
       "- No prefix = terminal: reply in the terminal only, never call a send/tts tool.",
-      "- Prefixed = channel: reply with the tool for that prefix. `[Whazaa]` `whatsapp_send`, `[Telex]` `telegram_send`, `[PAILot]` `pailot_send`, `[<App>]`/`[<App>:doc …]` (app pane) `app_send(app=<App>)`; `:voice` variants use the matching `_tts` tool, never `_send`.",
+      "- Prefixed = channel: reply with the tool for that prefix. `[Whazaa]` `whatsapp_send`, `[Telex]` `telegram_send`, `[PAILot]` `pailot_send`, `[<App>]`/`[<App>:doc …]` (app pane) `app_send(app=<App>)`; `[Chat: <title>]`-headed app messages are answered with `pane_reply(chat=<title>, text=...)`; `:voice` variants use the matching `_tts` tool, never `_send`.",
       "- `[Session:NAME]`: reply via `aibroker_send_to_session(target=NAME, message=...)`.",
       "- `[Task]` is a work order (close with `pai task done <id>`); `[Task:comment]` is a correction; `[Keepalive]` needs no tools.",
       "- Never open a blocking interactive prompt for a channel message; decide it or ask on the source channel.",
@@ -1393,6 +1393,24 @@ server.tool(
   async ({ app, message, session }) => {
     try {
       const r = await hub.call_raw("app_send", { app, text: message, sessionId: session ?? getSessionId() }) as any;
+      return ok(`Sent to ${r?.panes ?? 1} pane(s).`);
+    } catch (e) { return err(e); }
+  },
+);
+
+server.tool(
+  "pane_reply",
+  "Answer an app pane chat. Use when the user's message carried a `[Chat: <title>]` header (e.g. from the Obsidian PAI Chat plugin); pass the title verbatim as chat. Optional progress {n,m} renders a progress line. `rolodex_pane_reply` is the same tool under the old name. Without app, reaches every pane that spoke to the session. Returns the number of panes reached.",
+  {
+    chat: z.string().min(1).describe("Chat title verbatim from the `[Chat: <title>]` header"),
+    text: z.string().min(1).describe("Reply text"),
+    progress: z.object({ n: z.number().int().min(0), m: z.number().int().min(0) }).optional().describe("Progress n of m"),
+    app: z.string().optional().describe("Restrict to panes of this app"),
+    session: z.string().optional().describe("Session id (default: the calling session)"),
+  },
+  async ({ chat, text, progress, app, session }) => {
+    try {
+      const r = await hub.call_raw("pane_reply", { chat, text, progress, app, sessionId: session ?? getSessionId() }) as any;
       return ok(`Sent to ${r?.panes ?? 1} pane(s).`);
     } catch (e) { return err(e); }
   },

@@ -16,6 +16,8 @@ export interface AppChannelDeps {
   sessionExists?(id: string): boolean | Promise<boolean>;
   /** Stable names (paiName, tabTitle, ...) per backend session id, for name addressing. */
   sessionAliases?(): Array<{ id: string; names: Array<string | null | undefined> }> | Promise<Array<{ id: string; names: Array<string | null | undefined> }>>;
+  /** Live sessions offered to panes (session picker). */
+  listSessions?(): Array<{ id: string; name: string; kind?: string }> | Promise<Array<{ id: string; name: string; kind?: string }>>;
   now?: () => number;
 }
 export interface AppChannelOpts {
@@ -91,6 +93,13 @@ export class AppChannel {
     sm.set(sid, f.session);
     pane.conn.send({ v: 1, type: "ack", id: f.id });
     return true;
+  }
+
+  async handleSessions(pane: Pane): Promise<void> {
+    try {
+      const sessions = (await this.deps.listSessions?.()) ?? [];
+      pane.conn.send({ v: 1, type: "sessions", sessions });
+    } catch { pane.conn.send(err("sessions_failed", "could not list sessions")); }
   }
 
   /** Exact id first, else a unique case-insensitive name match. Null = unknown. */
