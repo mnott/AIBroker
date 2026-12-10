@@ -154,7 +154,7 @@ export class AppChannel {
   }
 
   /** Number of panes reached (0 = dropped). Chat title is read from a leading `[Chat: <title>]` in text. */
-  reply(sessionId: string, text: string, inReplyTo?: string, app?: string): number {
+  reply(sessionId: string, text: string, inReplyTo?: string, app?: string, images?: { name: string; mime: string; data: string }[]): number {
     let n = 0;
     let targets = this.targets(sessionId);
     const chat = chatTitle(text);
@@ -166,7 +166,7 @@ export class AppChannel {
     }
     for (const p of targets) {
       if (app && p.app !== app) continue;
-      try { p.conn.send({ v: 1, type: "reply", session: this.sent.get(p)?.get(sessionId) ?? sessionId, text, ...(inReplyTo && { inReplyTo }) }); n++; } catch { /* dead conn */ }
+      try { p.conn.send({ v: 1, type: "reply", session: this.sent.get(p)?.get(sessionId) ?? sessionId, text, ...(inReplyTo && { inReplyTo }), ...(images?.length ? { images } : {}) }); n++; } catch { /* dead conn */ }
     }
     return n;
   }

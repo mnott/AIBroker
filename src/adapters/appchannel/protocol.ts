@@ -26,7 +26,7 @@ export interface ActionSpec { kind: "reply" | "mark" | "revise" | (string & {});
 
 export type HubFrame =
   | { v: 1; type: "ready"; sessions?: string[] }
-  | { v: 1; type: "reply"; session: string; text: string; inReplyTo?: string }
+  | { v: 1; type: "reply"; session: string; text: string; inReplyTo?: string; images?: { name: string; mime: string; data: string }[] }
   | { v: 1; type: "action"; actionId: string; session: string; action: ActionSpec; needsConfirm: true }
   | { v: 1; type: "ack"; id: string }
   | { v: 1; type: "error"; code: string; message: string }
