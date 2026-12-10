@@ -16,7 +16,7 @@ export interface DocContext { fileId: string; page?: number; selection?: string;
 export interface MessageContext { doc?: DocContext; extra?: Record<string, unknown> }
 
 export type ClientFrame =
-  | { v: 1; type: "hello"; app: string; paneId: string; token: string }
+  | { v: 1; type: "hello"; app: string; paneId: string; token: string; name?: string }
   | { v: 1; type: "message"; id: string; session: string; text: string; context?: MessageContext }
   | { v: 1; type: "confirm"; actionId: string; approve: boolean }
   | { v: 1; type: "sessions" }
@@ -82,7 +82,9 @@ export function parseClientFrame(raw: string | Buffer): ParseResult {
   switch (j.type) {
     case "hello":
       if (!str(j.app, 64) || !str(j.paneId, MAX_ID) || !str(j.token, 512)) return { ok: false, error: "hello needs app, paneId, token" };
-      return { ok: true, frame: { v: 1, type: "hello", app: j.app, paneId: j.paneId, token: j.token } };
+      const hf: ClientFrame = { v: 1, type: "hello", app: j.app, paneId: j.paneId, token: j.token };
+      if (typeof j.name === "string" && j.name.trim()) hf.name = cleanName(j.name);
+      return { ok: true, frame: hf };
     case "message": {
       if (!str(j.id, MAX_ID) || !str(j.session, MAX_ID) || !str(j.text, MAX_TEXT)) return { ok: false, error: "message needs id, session, text" };
       const f: ClientFrame = { v: 1, type: "message", id: j.id, session: j.session, text: j.text };
@@ -115,6 +117,12 @@ function cleanId(s: string): string {
   return s.replace(/[\u0000-\u001f\u007f\s\[\]"=,]/g, "").slice(0, MAX_ID);
 }
 
+/** Vault/display name from the pane's hello: keeps spaces and unicode, drops brackets, quotes, control chars. */
+export function cleanName(s: string): string {
+  // eslint-disable-next-line no-control-regex
+  return s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029"\[\]]/g, "").trim().slice(0, 64);
+}
+
 /** File ids keep spaces and unicode; only control chars, `"` and `]` are dropped (emitted quoted). */
 function cleanFile(s: string): string {
   // eslint-disable-next-line no-control-regex
@@ -127,10 +135,10 @@ function oneLine(s: string): string {
 }
 
 /** e.g. `[CaseLeaf:doc file="<id>" page=3 marks=a,b] "selected text" ` ("" without context). */
-export function formatChannelPrefix(app: string, context?: MessageContext): string {
+export function formatChannelPrefix(app: string, context?: MessageContext, name?: string): string {
   const doc = context?.doc;
   if (!doc) return "";
-  const parts = [`${sanitizeApp(app)}:doc`, `file="${cleanFile(doc.fileId)}"`];
+  const parts = [name ? `PAI ${cleanName(name)}` : `${sanitizeApp(app)}:doc`, `file="${cleanFile(doc.fileId)}"`];
   if (doc.page !== undefined) parts.push(`page=${doc.page}`);
   if (doc.marks?.length) parts.push(`marks=${doc.marks.map(cleanId).filter(Boolean).join(",")}`);
   let out = `[${parts.join(" ")}] `;
@@ -142,7 +150,8 @@ export function formatChannelPrefix(app: string, context?: MessageContext): stri
 }
 
 /** The full single-line string typed into the session. */
-export function formatInbound(app: string, text: string, context?: MessageContext): string {
+export function formatInbound(app: string, text: string, context?: MessageContext, name?: string): string {
   const body = oneLine(text);
-  return context?.doc ? formatChannelPrefix(app, context) + body : `[${sanitizeApp(app)}] ${body}`;
+  if (context?.doc) return formatChannelPrefix(app, context, name) + body;
+  return name ? `[PAI ${cleanName(name)}] ${body}` : `[${sanitizeApp(app)}] ${body}`;
 }
