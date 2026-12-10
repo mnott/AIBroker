@@ -27,7 +27,8 @@ import { recordSessions, successorOf } from "../core/session-history.js";
 import { startMqttBroker, stopMqttBroker, setMqttInboundHandler, mqttPublishTyping, getMqttClientCount, mqttPublishText, mqttPublishControl } from "../adapters/pailot/mqtt-broker.js";
 import { registerToken as apnsRegisterToken, sendPush as apnsSendPush } from "../apns/client.js";
 import { loadQueue, flushQueue } from "../adapters/pailot/message-queue.js";
-import { handleScreenshot } from "./screenshot.js";
+import { handleScreenshot, captureSessionPng } from "./screenshot.js";
+import { readSessionContentAsync } from "./session-content.js";
 import { APIBackend } from "../backend/api.js";
 import { HybridSessionManager, setHybridManager } from "../core/hybrid.js";
 import { router } from "../core/router.js";
@@ -738,6 +739,13 @@ export async function startDaemon(options?: {
         || (await discoverLiveSessions({ fresh: true })).some((x) => !x.workerPane && x.id === id),
       sessionAliases: async () => (await discoverLiveSessions({ fresh: true }))
         .filter((x) => !x.workerPane).map((x) => ({ id: x.id, names: [x.paiName, x.tabTitle] })),
+      // Visible terminal text (same reader as aibroker_session_content) + window PNG via the /ss capture path; image omitted on failure.
+      screen: async (id) => {
+        const c = await readSessionContentAsync(id, 60, { fresh: true });
+        if (!c) return null;
+        const png = await captureSessionPng(id).catch(() => null);
+        return { text: c.content, ...(png && { image: png.buffer.toString("base64") }) };
+      },
       listSessions: async () => appChannelSessions(await discoverLiveSessions({ fresh: true })),
     });
   } catch (e) { log(`AppChannel: start failed: ${e}`); }

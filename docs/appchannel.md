@@ -25,6 +25,8 @@ Client to hub:
 - `hello {app, paneId, token}`
 - `message {id, session, text, context?: {doc?: {fileId, page?, selection?, marks?: string[], title?}, extra?: {...}}}` (selection max 8 KiB, marks max 200)
 - `confirm {actionId, approve}`
+- `sessions`, `subscribe {sessions, active?}`
+- `screen {session}`: asks for the session's visible terminal text; addressed like `message` (id or name)
 - `ping`
 
 Hub to client:
@@ -32,6 +34,7 @@ Hub to client:
 - `ready {sessions?}`
 - `reply {session, text, inReplyTo?}`
 - `action {actionId, session, action: {kind: "reply"|"mark"|"revise"|string, args}, needsConfirm: true}`
+- `screen {session, text, image?}`: answer to `screen`; `text` is the last 60 terminal lines, capped at 20000 chars (tail kept); `image` is a base64 PNG of the session's iTerm window (same capture as `/ss`), omitted when capture fails, for tmux, or above ~1.5 MB. Errors: `session_not_found`, `session_ambiguous`, `screen_failed`
 - `ack {id}`
 - `error {code, message}`: `auth`, `bad_frame`, `hello_required`, `hello_timeout`, `session_not_found`, `session_ambiguous`, `rate_limited`, `unknown_action`, `deliver_failed`
 - `pong`

@@ -18,8 +18,13 @@ export interface AppChannelDeps {
   sessionAliases?(): Array<{ id: string; names: Array<string | null | undefined> }> | Promise<Array<{ id: string; names: Array<string | null | undefined> }>>;
   /** Live sessions offered to panes (session picker). */
   listSessions?(): Array<{ id: string; name: string; kind?: string }> | Promise<Array<{ id: string; name: string; kind?: string }>>;
+  /** Visible terminal text (and optionally a base64 PNG of the window) of a resolved session; null = unreadable. */
+  screen?(sessionId: string): Promise<{ text: string; image?: string } | null> | { text: string; image?: string } | null;
   now?: () => number;
 }
+/** Caps on a `screen` reply: text chars, base64 image chars (~1.5 MB PNG). */
+export const MAX_SCREEN_TEXT = 20_000;
+export const MAX_SCREEN_IMAGE = 2_000_000;
 export interface AppChannelOpts {
   /** app -> accepted token(s) */
   tokens: Record<string, string | string[]>;
@@ -120,6 +125,20 @@ export class AppChannel {
       const sessions = (await this.deps.listSessions?.()) ?? [];
       pane.conn.send({ v: 1, type: "sessions", sessions });
     } catch { pane.conn.send(err("sessions_failed", "could not list sessions")); }
+  }
+
+  /** Reply with the session's visible terminal text (+ window PNG when capturable). Same addressing as `message`. */
+  async handleScreen(pane: Pane, f: { session: string }): Promise<void> {
+    const sid = await this.resolveSession(f.session);
+    if (sid === "ambiguous") { pane.conn.send(err("session_ambiguous", "session name matches several sessions")); return; }
+    if (sid === null) { pane.conn.send(err("session_not_found", "no such session")); return; }
+    try {
+      const r = await this.deps.screen?.(sid);
+      if (!r) { pane.conn.send(err("screen_failed", "could not read the session screen")); return; }
+      const text = r.text.length > MAX_SCREEN_TEXT ? r.text.slice(-MAX_SCREEN_TEXT) : r.text;
+      const image = r.image && r.image.length <= MAX_SCREEN_IMAGE ? r.image : undefined;
+      pane.conn.send({ v: 1, type: "screen", session: f.session, text, ...(image && { image }) });
+    } catch { pane.conn.send(err("screen_failed", "could not read the session screen")); }
   }
 
   /** Exact id first, else a unique case-insensitive name match. Null = unknown. */

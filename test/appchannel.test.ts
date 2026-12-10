@@ -126,6 +126,40 @@ describe("channel", () => {
     match(parseClientFrame(JSON.stringify({ v: 1, type: "subscribe", sessions: ["a"], active: "a" })), { ok: true, frame: { type: "subscribe", sessions: ["a"], active: "a" } });
     match(parseClientFrame(JSON.stringify({ v: 1, type: "subscribe", sessions: [1] })), { ok: false });
   });
+  describe("screen", () => {
+    const mkS = (screen: any) => new AppChannel({ deliver: mock.fn(), sessionExists: (id) => id === "s1", screen }, { tokens: { CaseLeaf: ["secret"] } });
+    it("frame parses", () => {
+      match(parseClientFrame(JSON.stringify({ v: 1, type: "screen", session: "s1" })), { ok: true, frame: { type: "screen", session: "s1" } });
+      match(parseClientFrame(JSON.stringify({ v: 1, type: "screen" })), { ok: false });
+    });
+    it("replies text and image", async () => {
+      const ch = mkS(async () => ({ text: "hello", image: "QUJD" }));
+      const { c, p } = pane(ch);
+      await ch.handleScreen(p, { session: "s1" });
+      assert.deepEqual(c.sent.at(-1), { v: 1, type: "screen", session: "s1", text: "hello", image: "QUJD" });
+    });
+    it("caps text (tail) and drops oversized image", async () => {
+      const ch = mkS(() => ({ text: "a".repeat(30_000) + "END", image: "x".repeat(2_000_001) }));
+      const { c, p } = pane(ch);
+      await ch.handleScreen(p, { session: "s1" });
+      const f = c.sent.at(-1) as any;
+      assert.equal(f.text.length, 20_000);
+      assert.ok(f.text.endsWith("END"));
+      assert.equal("image" in f, false);
+    });
+    it("unknown session / read failure error frames", async () => {
+      const ch = mkS(async () => null);
+      const { c, p } = pane(ch);
+      await ch.handleScreen(p, { session: "zzz" });
+      match(c.sent.at(-1), { type: "error", code: "session_not_found" });
+      await ch.handleScreen(p, { session: "s1" });
+      match(c.sent.at(-1), { type: "error", code: "screen_failed" });
+      const ch2 = mkS(() => { throw new Error("boom"); });
+      const b = pane(ch2);
+      await ch2.handleScreen(b.p, { session: "s1" });
+      match(b.c.sent.at(-1), { code: "screen_failed" });
+    });
+  });
   it("unknown session errors", async () => {
     const { ch, deliver } = mk();
     const { c, p } = pane(ch);
