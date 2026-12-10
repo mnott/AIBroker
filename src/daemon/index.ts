@@ -738,6 +738,9 @@ export async function startDaemon(options?: {
         || (await discoverLiveSessions({ fresh: true })).some((x) => !x.workerPane && x.id === id),
       sessionAliases: async () => (await discoverLiveSessions({ fresh: true }))
         .filter((x) => !x.workerPane).map((x) => ({ id: x.id, names: [x.paiName, x.tabTitle] })),
+      listSessions: async () => (await discoverLiveSessions({ fresh: true }))
+        .filter((x) => !x.workerPane && ((x as { sessionKind?: string }).sessionKind ?? "claude-code") === "claude-code")
+        .map((x) => ({ id: x.id, name: x.paiName || x.tabTitle || x.id })),
     });
   } catch (e) { log(`AppChannel: start failed: ${e}`); }
   try { (await import("../adapters/pailot/push-audio-server.js")).startPushAudioServer(); } catch (e) { log(`PushAudio: start failed: ${e}`); }

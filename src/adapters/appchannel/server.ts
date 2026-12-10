@@ -43,6 +43,7 @@ export function attachAppChannel(wss: WebSocketServer, channel: AppChannel, hell
       if (f.type === "ping") send({ v: 1, type: "pong" });
       else if (f.type === "message") void channel.handleMessage(pane, f);
       else if (f.type === "confirm") channel.handleConfirm(pane, f);
+      else if (f.type === "sessions") void channel.handleSessions(pane);
       else send({ v: 1, type: "error", code: "bad_frame", message: "unexpected hello" });
     });
     ws.on("close", () => { clearTimeout(timer); if (pane) channel.unregister(pane); });

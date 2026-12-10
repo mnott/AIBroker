@@ -19,6 +19,7 @@ export type ClientFrame =
   | { v: 1; type: "hello"; app: string; paneId: string; token: string }
   | { v: 1; type: "message"; id: string; session: string; text: string; context?: MessageContext }
   | { v: 1; type: "confirm"; actionId: string; approve: boolean }
+  | { v: 1; type: "sessions" }
   | { v: 1; type: "ping" };
 
 export interface ActionSpec { kind: "reply" | "mark" | "revise" | (string & {}); args: Record<string, unknown> }
@@ -29,6 +30,7 @@ export type HubFrame =
   | { v: 1; type: "action"; actionId: string; session: string; action: ActionSpec; needsConfirm: true }
   | { v: 1; type: "ack"; id: string }
   | { v: 1; type: "error"; code: string; message: string }
+  | { v: 1; type: "sessions"; sessions: Array<{ id: string; name: string; kind?: string }> }
   | { v: 1; type: "pong" };
 
 export type ParseResult = { ok: true; frame: ClientFrame } | { ok: false; error: string };
@@ -94,6 +96,8 @@ export function parseClientFrame(raw: string | Buffer): ParseResult {
     case "confirm":
       if (!str(j.actionId, MAX_ID) || typeof j.approve !== "boolean") return { ok: false, error: "confirm needs actionId, approve" };
       return { ok: true, frame: { v: 1, type: "confirm", actionId: j.actionId, approve: j.approve } };
+    case "sessions":
+      return { ok: true, frame: { v: 1, type: "sessions" } };
     case "ping":
       return { ok: true, frame: { v: 1, type: "ping" } };
     default:

@@ -23,6 +23,7 @@ import type { APIBackend } from "../backend/api.js";
 import type { HybridSessionManager } from "../core/hybrid.js";
 import { randomUUID } from "node:crypto";
 import { getAppChannel } from "../adapters/appchannel/server.js";
+import { paneReplyText } from "../adapters/appchannel/pane-reply.js";
 import { registerToken as apnsRegisterToken, getTokens as apnsGetTokens } from "../apns/client.js";
 import { createBrokerMessage } from "../types/broker.js";
 import type { BrokerMessage } from "../types/broker.js";
@@ -2050,6 +2051,21 @@ export function registerCoreHandlers(
     if (!sessionId) return { ok: false, error: "app_send: cannot resolve the session" };
     const reached = getAppChannel().reply(sessionId, text, undefined, app);
     if (reached === 0) return { ok: false, error: `no pane of ${app} is listening` };
+    return { ok: true, result: { sent: true, panes: reached } };
+  });
+
+  /**
+   * pane_reply — generic answer to an app pane that addressed the session with a `[Chat: <title>]` header.
+   */
+  server.on("pane_reply", async (req) => {
+    const { chat, text, progress, app, sessionId: callerSessionId } = req.params as { chat?: string; text?: string; progress?: { n: number; m: number }; app?: string; sessionId?: string };
+    let out: string;
+    try { out = paneReplyText(chat ?? "", text ?? "", progress); } catch (e) { return { ok: false, error: `pane_reply: ${e instanceof Error ? e.message : String(e)}` }; }
+    const tmuxStable = req.tmuxPane ? (aibrokerIdForPane(req.tmuxPane) ?? req.tmuxPane) : undefined;
+    const sessionId = tmuxStable || callerSessionId || lastRoutedSessionId || activeItermSessionId || undefined;
+    if (!sessionId) return { ok: false, error: "pane_reply: cannot resolve the session" };
+    const reached = getAppChannel().reply(sessionId, out, undefined, app);
+    if (reached === 0) return { ok: false, error: "pane_reply: no pane is listening" };
     return { ok: true, result: { sent: true, panes: reached } };
   });
 
