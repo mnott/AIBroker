@@ -368,6 +368,34 @@ describe("pane reply", () => {
     assert.throws(() => paneReplyText("", "x"));
     assert.throws(() => paneReplyText("c", "  "));
   });
+  it("loadPaneImages validates and loads", async () => {
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { loadPaneImages, MAX_PANE_IMAGE_BYTES } = await import("../src/adapters/appchannel/pane-reply.js");
+    const d = mkdtempSync(join(tmpdir(), "pimg-"));
+    const png = join(d, "a.png");
+    writeFileSync(png, Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(8)]));
+    const r = await loadPaneImages([png]);
+    assert.equal(r[0].name, "a.png"); assert.equal(r[0].mime, "image/png");
+    const txt = join(d, "a.txt"); writeFileSync(txt, "hi");
+    await assert.rejects(loadPaneImages([txt]), /not an image/);
+    const big = join(d, "big.png");
+    writeFileSync(big, Buffer.alloc(MAX_PANE_IMAGE_BYTES + 1, 1));
+    await assert.rejects(loadPaneImages([big]), /too large/);
+    await assert.rejects(loadPaneImages(["rel.png"]), /absolute/);
+    await assert.rejects(loadPaneImages([join(d, "none.png")]), /not found/);
+  });
+  it("channel.reply includes images only when given", async () => {
+    const { ch } = mk();
+    const A = pane(ch);
+    await ch.handleMessage(A.p, msg("s1"));
+    const imgs = [{ name: "a.png", mime: "image/png", data: "AAAA" }];
+    assert.equal(ch.reply("s1", "x", undefined, undefined, imgs), 1);
+    match(A.c.sent.at(-1), { type: "reply", images: imgs });
+    ch.reply("s1", "y");
+    assert.equal((A.c.sent.at(-1) as any).images, undefined);
+  });
   it("channel.reply routes by app", async () => {
     const { ch } = mk();
     const A = pane(ch), B = pane(ch, conn(), { ...hello, app: "Other", paneId: "p2" });

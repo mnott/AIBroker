@@ -1400,17 +1400,18 @@ server.tool(
 
 server.tool(
   "pane_reply",
-  "Answer an app pane chat. Use when the user's message carried a `[Chat: <title>]` header (e.g. from the Obsidian PAI Chat plugin); pass the title verbatim as chat. Optional progress {n,m} renders a progress line. `rolodex_pane_reply` is the same tool under the old name. Without app, reaches every pane that spoke to the session. Returns the number of panes reached.",
+  "Answer an app pane chat. Use when the user's message carried a `[Chat: <title>]` header (e.g. from the Obsidian PAI Chat plugin); pass the title verbatim as chat. Optional progress {n,m} renders a progress line. Optional images (absolute paths, png/jpg/gif/webp, max 5 MB each, max 8) are shown in the reply bubble. `rolodex_pane_reply` is the same tool under the old name. Without app, reaches every pane that spoke to the session. Returns the number of panes reached.",
   {
     chat: z.string().min(1).describe("Chat title verbatim from the `[Chat: <title>]` header"),
     text: z.string().min(1).describe("Reply text"),
+    images: z.array(z.string()).optional().describe("Absolute paths of images (png/jpg/gif/webp, max 5 MB each) shown in the reply bubble"),
     progress: z.object({ n: z.number().int().min(0), m: z.number().int().min(0) }).optional().describe("Progress n of m"),
     app: z.string().optional().describe("Restrict to panes of this app"),
     session: z.string().optional().describe("Session id (default: the calling session)"),
   },
-  async ({ chat, text, progress, app, session }) => {
+  async ({ chat, text, images, progress, app, session }) => {
     try {
-      const r = await hub.call_raw("pane_reply", { chat, text, progress, app, sessionId: session ?? getSessionId() }) as any;
+      const r = await hub.call_raw("pane_reply", { chat, text, images, progress, app, sessionId: session ?? getSessionId() }) as any;
       return ok(`Sent to ${r?.panes ?? 1} pane(s).`);
     } catch (e) { return err(e); }
   },

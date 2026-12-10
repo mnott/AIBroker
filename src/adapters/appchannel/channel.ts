@@ -128,11 +128,11 @@ export class AppChannel {
   }
 
   /** Number of panes reached (0 = dropped). */
-  reply(sessionId: string, text: string, inReplyTo?: string, app?: string): number {
+  reply(sessionId: string, text: string, inReplyTo?: string, app?: string, images?: { name: string; mime: string; data: string }[]): number {
     let n = 0;
     for (const p of this.targets(sessionId)) {
       if (app && p.app !== app) continue;
-      try { p.conn.send({ v: 1, type: "reply", session: this.sent.get(p)?.get(sessionId) ?? sessionId, text, ...(inReplyTo && { inReplyTo }) }); n++; } catch { /* dead conn */ }
+      try { p.conn.send({ v: 1, type: "reply", session: this.sent.get(p)?.get(sessionId) ?? sessionId, text, ...(inReplyTo && { inReplyTo }), ...(images?.length ? { images } : {}) }); n++; } catch { /* dead conn */ }
     }
     return n;
   }
