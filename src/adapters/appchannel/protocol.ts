@@ -8,6 +8,7 @@ export const MAX_FRAME_BYTES = 64 * 1024;
 export const MAX_SELECTION = 8 * 1024;
 export const MAX_MARKS = 200;
 const MAX_ID = 200;
+const MAX_FILE = 1024;
 const MAX_TEXT = 32 * 1024;
 const MAX_TITLE = 500;
 
@@ -41,7 +42,7 @@ function parseContext(c: unknown): MessageContext | string {
   if (c.doc !== undefined) {
     const d = c.doc;
     if (!isObj(d)) return "context.doc must be an object";
-    if (!str(d.fileId, MAX_ID)) return "context.doc.fileId invalid";
+    if (!str(d.fileId, MAX_FILE)) return "context.doc.fileId invalid";
     const doc: DocContext = { fileId: d.fileId };
     if (d.page !== undefined) {
       if (typeof d.page !== "number" || !Number.isInteger(d.page) || d.page < 0 || d.page > 1_000_000) return "context.doc.page invalid";
@@ -110,16 +111,22 @@ function cleanId(s: string): string {
   return s.replace(/[\u0000-\u001f\u007f\s\[\]"=,]/g, "").slice(0, MAX_ID);
 }
 
+/** File ids keep spaces and unicode; only control chars, `"` and `]` are dropped (emitted quoted). */
+function cleanFile(s: string): string {
+  // eslint-disable-next-line no-control-regex
+  return s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029"\]]/g, "").slice(0, MAX_FILE);
+}
+
 function oneLine(s: string): string {
   // eslint-disable-next-line no-control-regex
   return s.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim();
 }
 
-/** e.g. `[CaseLeaf:doc file=<id> page=3 marks=a,b] "selected text" ` ("" without context). */
+/** e.g. `[CaseLeaf:doc file="<id>" page=3 marks=a,b] "selected text" ` ("" without context). */
 export function formatChannelPrefix(app: string, context?: MessageContext): string {
   const doc = context?.doc;
   if (!doc) return "";
-  const parts = [`${sanitizeApp(app)}:doc`, `file=${cleanId(doc.fileId)}`];
+  const parts = [`${sanitizeApp(app)}:doc`, `file="${cleanFile(doc.fileId)}"`];
   if (doc.page !== undefined) parts.push(`page=${doc.page}`);
   if (doc.marks?.length) parts.push(`marks=${doc.marks.map(cleanId).filter(Boolean).join(",")}`);
   let out = `[${parts.join(" ")}] `;

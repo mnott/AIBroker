@@ -61,17 +61,28 @@ describe("protocol", () => {
 describe("prefix", () => {
   it("formats doc context", () => {
     assert.equal(formatChannelPrefix("CaseLeaf", { doc: { fileId: "f1", page: 3, marks: ["a", "b"], selection: "some text" } }),
-      '[CaseLeaf:doc file=f1 page=3 marks=a,b] "some text" ');
+      '[CaseLeaf:doc file="f1" page=3 marks=a,b] "some text" ');
   });
   it("collapses newlines and strips brackets/control chars", () => {
     const out = formatInbound("Case Leaf!]\n", "line1\nline2", {
       doc: { fileId: "f]\n[evil", selection: "a\nb\r\nc\u0007\"] injected" , marks: ["x]y"] },
     });
     assert.doesNotMatch(out, /[\n\r\u0007]/);
-    assert.equal(out.startsWith("[CaseLeaf:doc file=fevil"), true);
+    assert.equal(out.startsWith('[CaseLeaf:doc file="f[evil'), true);
     assert.equal(out.match(/\]/g)!.length, 2); // prefix close + the quoted selection's own "]" only
     assert.equal(out.endsWith("line1 line2"), true);
     assert.ok(out.includes("marks=xy"));
+  });
+});
+
+describe("prefix file quoting", () => {
+  it("keeps spaces in the evidence path", () => {
+    const id = "99 - My Capgemini/00 - Pre-Hiring/Offer/2026-12-10 Capgemini Invent CH Senior Manager pay framework.md";
+    assert.equal(formatChannelPrefix("Obsidian-Rolodex", { doc: { fileId: id } }), `[Obsidian-Rolodex:doc file="${id}"] `);
+  });
+  it("cannot break out via quote, bracket, newline", () => {
+    const out = formatChannelPrefix("A", { doc: { fileId: 'a"] x\n[b\u0007 c' } });
+    assert.equal(out, '[A:doc file="a x[b c"] ');
   });
 });
 
@@ -89,7 +100,7 @@ describe("channel", () => {
     const { c, p } = pane(ch);
     match(c.sent[0], { type: "ready" });
     await ch.handleMessage(p, msg("s1", "check this", { doc: { fileId: "f9", page: 2 } }));
-    assert.deepEqual(deliver.mock.calls.map((c) => c.arguments), [["s1", "[CaseLeaf:doc file=f9 page=2] check this"]]);
+    assert.deepEqual(deliver.mock.calls.map((c) => c.arguments), [["s1", '[CaseLeaf:doc file="f9" page=2] check this']]);
     assert.deepEqual(c.sent.at(-1), { v: 1, type: "ack", id: "m1" });
   });
   it("unknown session errors", async () => {
@@ -217,7 +228,7 @@ describe("server + client", () => {
     const reply = new Promise<any>((r) => client!.onReply(r));
     const action = new Promise<any>((r) => client!.onAction(r));
     client.send("s1", "hello", { doc: { fileId: "f1", page: 1, selection: "sel" } });
-    await waitFor(() => assert.deepEqual(deliver.mock.calls.map((c) => c.arguments), [["s1", '[CaseLeaf:doc file=f1 page=1] "sel" hello']]));
+    await waitFor(() => assert.deepEqual(deliver.mock.calls.map((c) => c.arguments), [["s1", '[CaseLeaf:doc file="f1" page=1] "sel" hello']]));
     assert.equal(ch.reply("s1", "answer"), 1);
     match(await reply, { session: "s1", text: "answer" });
     const res = ch.requestAction("s1", { kind: "mark", args: { page: 1 } });
