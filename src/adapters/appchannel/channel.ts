@@ -10,7 +10,7 @@ export interface PaneConn { send(frame: HubFrame): void }
 type Hello = Extract<ClientFrame, { type: "hello" }>;
 type Msg = Extract<ClientFrame, { type: "message" }>;
 
-export interface Pane { conn: PaneConn; app: string; paneId: string; stamps: number[]; name?: string }
+export interface Pane { conn: PaneConn; app: string; paneId: string; stamps: number[]; name?: string; subs?: Set<string>; active?: string }
 export interface AppChannelDeps {
   deliver(sessionId: string, text: string): Promise<void> | void;
   sessionExists?(id: string): boolean | Promise<boolean>;
@@ -81,6 +81,12 @@ export class AppChannel {
       p.panes.delete(pane);
       if (p.panes.size === 0) { clearTimeout(p.timer); this.pending.delete(id); p.resolve({ timeout: true }); }
     }
+  }
+
+  /** Replace the pane's subscribed sessions (replies from them reach the pane without a prior send). */
+  handleSubscribe(pane: Pane, f: { sessions: string[]; active?: string }): void {
+    pane.subs = new Set(f.sessions);
+    if (f.active !== undefined) pane.active = f.active; else delete pane.active;
   }
 
   async handleMessage(pane: Pane, f: Msg): Promise<boolean> {
@@ -164,6 +170,7 @@ export class AppChannel {
       const inSession = targets.filter((p) => byChat.includes(p));
       targets = inSession.length ? inSession : byChat.length ? byChat : targets;
     }
+    for (const p of this.panes) if (p.subs?.has(sessionId) && !targets.includes(p)) targets = [...targets, p];
     for (const p of targets) {
       if (app && p.app !== app) continue;
       try { p.conn.send({ v: 1, type: "reply", session: this.sent.get(p)?.get(sessionId) ?? sessionId, text, ...(inReplyTo && { inReplyTo }), ...(images?.length ? { images } : {}) }); n++; } catch { /* dead conn */ }
