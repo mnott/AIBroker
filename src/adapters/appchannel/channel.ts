@@ -10,7 +10,7 @@ export interface PaneConn { send(frame: HubFrame): void }
 type Hello = Extract<ClientFrame, { type: "hello" }>;
 type Msg = Extract<ClientFrame, { type: "message" }>;
 
-export interface Pane { conn: PaneConn; app: string; paneId: string; stamps: number[] }
+export interface Pane { conn: PaneConn; app: string; paneId: string; stamps: number[]; name?: string }
 export interface AppChannelDeps {
   deliver(sessionId: string, text: string): Promise<void> | void;
   sessionExists?(id: string): boolean | Promise<boolean>;
@@ -29,6 +29,12 @@ export interface AppChannelOpts {
 }
 export type ActionResult = { approved: boolean } | { timeout: true };
 
+/** Chat title from a `[Chat: <title>]` marker, lowercased; null when absent. */
+export function chatTitle(text: string): string | null {
+  const m = /\[Chat:\s*([^\]]+)\]/.exec(text ?? "");
+  return m ? m[1].trim().toLowerCase() : null;
+}
+
 const err = (code: string, message: string): HubFrame => ({ v: 1, type: "error", code, message });
 
 export class AppChannel {
@@ -36,6 +42,7 @@ export class AppChannel {
   private lastSpoke = new Map<string, Map<Pane, number>>(); // session -> pane -> time
   private pending = new Map<string, { panes: Set<Pane>; resolve: (r: ActionResult) => void; timer: ReturnType<typeof setTimeout> }>();
   private panes = new Set<Pane>();
+  private lastChat = new Map<string, Map<Pane, number>>(); // chat title (lowercase) -> pane -> time
   private sent = new Map<Pane, Map<string, string>>(); // pane -> resolved id -> session value the pane sent
   private now: () => number;
   private replyWindow: number;
@@ -59,7 +66,7 @@ export class AppChannel {
     // Compare against every token (no early exit) to keep timing flat.
     for (const t of toks ?? []) if (macEquals(hello.token, t)) ok = true;
     if (!toks || !ok) { conn.send(err("auth", "authentication failed")); return null; }
-    const pane: Pane = { conn, app: hello.app, paneId: hello.paneId, stamps: [] };
+    const pane: Pane = { conn, app: hello.app, paneId: hello.paneId, stamps: [], ...(hello.name && { name: hello.name }) };
     this.panes.add(pane);
     conn.send({ v: 1, type: "ready" });
     return pane;
@@ -69,6 +76,7 @@ export class AppChannel {
     this.panes.delete(pane);
     this.sent.delete(pane);
     for (const m of this.lastSpoke.values()) m.delete(pane);
+    for (const m of this.lastChat.values()) m.delete(pane);
     for (const [id, p] of this.pending) {
       p.panes.delete(pane);
       if (p.panes.size === 0) { clearTimeout(p.timer); this.pending.delete(id); p.resolve({ timeout: true }); }
@@ -83,7 +91,7 @@ export class AppChannel {
     const sid = await this.resolveSession(f.session);
     if (sid === "ambiguous") { pane.conn.send(err("session_ambiguous", "session name matches several sessions")); return false; }
     if (sid === null) { pane.conn.send(err("session_not_found", "no such session")); return false; }
-    try { await this.deps.deliver(sid, formatInbound(pane.app, f.text, f.context)); }
+    try { await this.deps.deliver(sid, formatInbound(pane.app, f.text, f.context, pane.name)); }
     catch (e) { pane.conn.send(err("deliver_failed", e instanceof Error ? e.message : "delivery failed")); return false; }
     let m = this.lastSpoke.get(sid);
     if (!m) this.lastSpoke.set(sid, (m = new Map()));
@@ -91,6 +99,12 @@ export class AppChannel {
     let sm = this.sent.get(pane);
     if (!sm) this.sent.set(pane, (sm = new Map()));
     sm.set(sid, f.session);
+    const chat = chatTitle(f.text);
+    if (chat) {
+      let cm = this.lastChat.get(chat);
+      if (!cm) this.lastChat.set(chat, (cm = new Map()));
+      cm.set(pane, t);
+    }
     pane.conn.send({ v: 1, type: "ack", id: f.id });
     return true;
   }
@@ -127,10 +141,30 @@ export class AppChannel {
     return out;
   }
 
-  /** Number of panes reached (0 = dropped). */
+  /** Panes that last sent this chat title (fallback when the replying session id differs from the one the pane addressed). */
+  private chatTargets(chat: string): Pane[] {
+    const m = this.lastChat.get(chat);
+    if (!m) return [];
+    const t = this.now();
+    const out: Pane[] = [];
+    for (const [p, at] of m) {
+      if (t - at > this.replyWindow || !this.panes.has(p)) m.delete(p); else out.push(p);
+    }
+    return out;
+  }
+
+  /** Number of panes reached (0 = dropped). Chat title is read from a leading `[Chat: <title>]` in text. */
   reply(sessionId: string, text: string, inReplyTo?: string, app?: string, images?: { name: string; mime: string; data: string }[]): number {
     let n = 0;
-    for (const p of this.targets(sessionId)) {
+    let targets = this.targets(sessionId);
+    const chat = chatTitle(text);
+    if (chat) {
+      // pane that sent this chat to this session, else any pane that last sent this chat
+      const byChat = this.chatTargets(chat);
+      const inSession = targets.filter((p) => byChat.includes(p));
+      targets = inSession.length ? inSession : byChat.length ? byChat : targets;
+    }
+    for (const p of targets) {
       if (app && p.app !== app) continue;
       try { p.conn.send({ v: 1, type: "reply", session: this.sent.get(p)?.get(sessionId) ?? sessionId, text, ...(inReplyTo && { inReplyTo }), ...(images?.length ? { images } : {}) }); n++; } catch { /* dead conn */ }
     }

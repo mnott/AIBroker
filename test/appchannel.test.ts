@@ -408,3 +408,31 @@ describe("pane reply", () => {
     void B;
   });
 });
+
+describe("pane switched to another session", () => {
+  it("reply from the switched-to session reaches the pane; also via chat title when ids differ", async () => {
+    const { ch } = mk({ sessions: ["default", "S"] });
+    const A = pane(ch), B = pane(ch, conn(), { ...hello, paneId: "p2" });
+    await ch.handleMessage(A.p, msg("S", "[Chat: PAI and Obsidian] hi"));
+    assert.equal(ch.reply("S", "[Chat: PAI and Obsidian] ok", undefined, "CaseLeaf"), 1);
+    assert.equal(A.c.sent.filter((f) => f.type === "reply").length, 1);
+    assert.equal(B.c.sent.filter((f) => f.type === "reply").length, 0);
+    // caller id differs from the id the pane addressed (e.g. tmux-stable id vs picker id)
+    assert.equal(ch.reply("other-id", "[Chat: PAI and Obsidian] ok2", undefined, "CaseLeaf"), 1);
+    assert.equal(ch.reply("other-id", "[Chat: Unknown] x", undefined, "CaseLeaf"), 0);
+  });
+});
+
+describe("hello name prefix", () => {
+  it("parses name; prefix with and without doc", async () => {
+    const f = parseClientFrame(JSON.stringify({ v: 1, type: "hello", app: "Obsidian-Rolodex", paneId: "p", token: "t", name: "Capgemini [x]" }));
+    assert.ok(f.ok && f.frame.type === "hello" && f.frame.name === "Capgemini x");
+    assert.equal(formatInbound("Obsidian-Rolodex", "(private) [Chat: T] hi", undefined, "Capgemini"), "[PAI Capgemini] (private) [Chat: T] hi");
+    assert.equal(formatInbound("Obsidian-Rolodex", "(private) hi", { doc: { fileId: "Chat/a b.md" } }, "Capgemini"), '[PAI Capgemini file="Chat/a b.md"] (private) hi');
+    assert.equal(formatInbound("Obsidian-Rolodex", "hi"), "[Obsidian-Rolodex] hi");
+    const { ch, deliver } = mk();
+    const { p } = pane(ch, conn(), { ...hello, name: "Vault" } as any);
+    await ch.handleMessage(p, msg("s1", "yo"));
+    assert.equal(deliver.mock.calls[0].arguments[1], "[PAI Vault] yo");
+  });
+});
