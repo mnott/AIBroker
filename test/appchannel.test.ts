@@ -521,3 +521,29 @@ describe("reconnect with the same paneId", () => {
     assert.equal(ch.reply("s1", "hi", undefined, "CaseLeaf"), 0);
   });
 });
+
+describe("pane reply without a session", () => {
+  it("replyByChat reaches the one pane that has the chat title; unknown title reaches 0", async () => {
+    const { ch } = mk();
+    const A = pane(ch);
+    await ch.handleMessage(A.p, msg("s1", "[Chat: Cap Net] hi"));
+    assert.equal(ch.replyByChat(paneReplyText("Cap Net", "ok")), 1);
+    match(A.c.sent.at(-1), { type: "reply", session: "s1", text: "[Chat: Cap Net] ok" });
+    assert.equal(ch.replyByChat(paneReplyText("Other", "ok")), 0);
+    assert.equal(ch.replyByChat(paneReplyText("Cap Net", "ok"), "NoSuchApp"), 0);
+  });
+  it("replyByChat delivers to all panes with the title", async () => {
+    const { ch } = mk();
+    const A = pane(ch), B = pane(ch, conn(), { ...hello, paneId: "p2" });
+    await ch.handleMessage(A.p, msg("s1", "[Chat: T] a")); await ch.handleMessage(B.p, msg("s2", "[Chat: T] b"));
+    assert.equal(ch.replyByChat(paneReplyText("T", "x")), 2);
+  });
+  it("sessionByCwd matches a unique exact cwd only", async () => {
+    const { sessionByCwd } = await import("../src/core/session-match.js");
+    const live = [{ id: "a", cwd: "/x/Rolodex" }, { id: "b", cwd: "/x/Other" }, { id: "c", cwd: "/x/Dup" }, { id: "d", cwd: "/x/Dup" }];
+    assert.equal(sessionByCwd("/x/Rolodex/", live), "a");
+    assert.equal(sessionByCwd("/x/Dup", live), undefined);
+    assert.equal(sessionByCwd("/x/None", live), undefined);
+    assert.equal(sessionByCwd(undefined, live), undefined);
+  });
+});

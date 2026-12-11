@@ -226,6 +226,24 @@ export class AppChannel {
   }
 
   /**
+   * Last-resort delivery when no session could be resolved (or it reached 0 panes): every pane that
+   * last sent this exact chat title gets the text. Returns the number of panes reached.
+   */
+  replyByChat(text: string, app?: string, images?: { name: string; mime: string; data: string }[]): number {
+    const chat = chatTitle(text);
+    if (!chat) return 0;
+    let n = 0;
+    for (const p of this.chatTargets(chat)) {
+      if (app && p.app !== app) continue;
+      const session = [...(p.subs ?? [])][0] ?? [...(this.sent.get(p)?.values() ?? [])].at(-1);
+      if (!session) continue;
+      try { p.conn.send({ v: 1, type: "reply", session, text, ...(images?.length ? { images } : {}) }); n++; } catch { /* dead conn */ }
+    }
+    if (n) log(`[AppChannel] reply fallback by chat title "${chat}" reached ${n} pane(s)`);
+    return n;
+  }
+
+  /**
    * Like reply, but subscription entries that are names/aliases are resolved now (same resolver as `message`),
    * so a restarted session with a new id still reaches panes subscribed by name.
    */
