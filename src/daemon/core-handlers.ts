@@ -2067,8 +2067,10 @@ export function registerCoreHandlers(
     } catch (e) { return { ok: false, error: `pane_reply: ${e instanceof Error ? e.message : String(e)}` }; }
     const tmuxStable = req.tmuxPane ? (aibrokerIdForPane(req.tmuxPane) ?? req.tmuxPane) : undefined;
     const sessionId = tmuxStable || callerSessionId || lastRoutedSessionId || activeItermSessionId || undefined;
-    if (!sessionId) return { ok: false, error: "pane_reply: cannot resolve the session" };
-    const reached = await getAppChannel().replyResolved(sessionId, out, undefined, app, images);
+    const reached = sessionId
+      ? await getAppChannel().replyResolved(sessionId, out, undefined, app, images)
+      : getAppChannel().replyByChat(chat ?? "", out, undefined, app, images);
+    if (!sessionId && reached === 0) return { ok: false, error: "pane_reply: cannot resolve the session" };
     if (reached === 0) return { ok: false, error: "pane_reply: no pane is listening" };
     return { ok: true, result: { sent: true, panes: reached } };
   });

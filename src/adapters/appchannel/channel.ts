@@ -11,7 +11,7 @@ export interface PaneConn { send(frame: HubFrame): void }
 type Hello = Extract<ClientFrame, { type: "hello" }>;
 type Msg = Extract<ClientFrame, { type: "message" }>;
 
-export interface Pane { conn: PaneConn; app: string; paneId: string; stamps: number[]; name?: string; subs?: Set<string>; active?: string }
+export interface Pane { conn: PaneConn; app: string; paneId: string; stamps: number[]; name?: string; subs?: Set<string>; active?: string; chats?: Map<string, string> }
 export interface AppChannelDeps {
   deliver(sessionId: string, text: string): Promise<void> | void;
   sessionExists?(id: string): boolean | Promise<boolean>;
@@ -79,6 +79,7 @@ export class AppChannel {
       if (old.app !== pane.app || old.paneId !== pane.paneId) continue;
       if (old.subs) pane.subs = new Set(old.subs);
       if (old.active !== undefined) pane.active = old.active;
+      if (old.chats) pane.chats = new Map(old.chats);
       this.migrate(old, pane);
     }
     this.panes.add(pane);
@@ -112,7 +113,8 @@ export class AppChannel {
   }
 
   /** Replace the pane's subscribed sessions (replies from them reach the pane without a prior send). */
-  handleSubscribe(pane: Pane, f: { sessions: string[]; active?: string }): void {
+  handleSubscribe(pane: Pane, f: { sessions: string[]; active?: string; chats?: Array<{ title: string; session: string }> }): void {
+    if (f.chats) pane.chats = new Map(f.chats.map((c) => [c.title.trim().toLowerCase(), c.session]));
     pane.subs = new Set(f.sessions);
     log(`[AppChannel] pane ${pane.paneId} ${pane.app}/${pane.name ?? ""} subscribe [${f.sessions.join(",")}]`);
     if (f.active !== undefined) pane.active = f.active; else delete pane.active;
@@ -202,6 +204,18 @@ export class AppChannel {
     return out;
   }
 
+  /** Deliver to panes whose subscribed chats contain this exact title (no time window); session = that chat's session. */
+  replyByChat(chat: string, text: string, inReplyTo?: string, app?: string, images?: { name: string; mime: string; data: string }[]): number {
+    let n = 0;
+    const key = chat.trim().toLowerCase();
+    for (const p of this.panes) {
+      const session = p.chats?.get(key);
+      if (session === undefined || (app && p.app !== app)) continue;
+      try { p.conn.send({ v: 1, type: "reply", session, text, ...(inReplyTo && { inReplyTo }), ...(images?.length ? { images } : {}) }); n++; } catch { /* dead conn */ }
+    }
+    return n;
+  }
+
   /** Number of panes reached (0 = dropped). Chat title is read from a leading `[Chat: <title>]` in text. */
   reply(sessionId: string, text: string, inReplyTo?: string, app?: string, images?: { name: string; mime: string; data: string }[], extra: Pane[] = []): number {
     let n = 0;
@@ -218,6 +232,7 @@ export class AppChannel {
       if (app && p.app !== app) continue;
       try { p.conn.send({ v: 1, type: "reply", session: this.sent.get(p)?.get(sessionId) ?? sessionId, text, ...(inReplyTo && { inReplyTo }), ...(images?.length ? { images } : {}) }); n++; } catch { /* dead conn */ }
     }
+    if (n === 0 && chat) n = this.replyByChat(chat, text, inReplyTo, app, images);
     if (n === 0) {
       const known = [...this.panes].map((p) => `${p.paneId}:${[...(p.subs ?? [])].join("|")}`).join(",");
       log(`[AppChannel] reply from ${sessionId} chat=${chat ?? ""} reached 0 panes (known panes: ${known})`);

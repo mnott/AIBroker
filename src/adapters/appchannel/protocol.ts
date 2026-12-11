@@ -20,7 +20,7 @@ export type ClientFrame =
   | { v: 1; type: "message"; id: string; session: string; text: string; context?: MessageContext }
   | { v: 1; type: "confirm"; actionId: string; approve: boolean }
   | { v: 1; type: "sessions" }
-  | { v: 1; type: "subscribe"; sessions: string[]; active?: string }
+  | { v: 1; type: "subscribe"; sessions: string[]; active?: string; chats?: Array<{ title: string; session: string }> }
   | { v: 1; type: "screen"; session: string }
   | { v: 1; type: "ping" };
 
@@ -107,6 +107,10 @@ export function parseClientFrame(raw: string | Buffer): ParseResult {
       if (!Array.isArray(j.sessions) || j.sessions.length > 200 || !j.sessions.every((x) => str(x, MAX_ID))) return { ok: false, error: "subscribe needs sessions: string[]" };
       const sf: ClientFrame = { v: 1, type: "subscribe", sessions: j.sessions as string[] };
       if (typeof j.active === "string" && str(j.active, MAX_ID)) sf.active = j.active;
+      if (Array.isArray(j.chats)) {
+        const chats = (j.chats as any[]).slice(0, 500).filter((c) => c && str(c.title, MAX_ID) && str(c.session, MAX_ID)).map((c) => ({ title: c.title as string, session: c.session as string }));
+        sf.chats = chats;
+      }
       return { ok: true, frame: sf };
     }
     case "screen":

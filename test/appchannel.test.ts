@@ -521,3 +521,20 @@ describe("reconnect with the same paneId", () => {
     assert.equal(ch.reply("s1", "hi", undefined, "CaseLeaf"), 0);
   });
 });
+
+describe("pane_reply via subscribed chats", () => {
+  it("fresh channel: subscribed chat title reaches the pane without a session", () => {
+    const { ch } = mk();
+    const A = pane(ch);
+    ch.handleSubscribe(A.p, { sessions: [], chats: [{ title: "X", session: "Rolodex" }] });
+    assert.equal(ch.replyByChat("X", "[Chat: X] hi", undefined, "CaseLeaf"), 1);
+    match(A.c.sent.at(-1), { type: "reply", session: "Rolodex", text: "[Chat: X] hi" });
+    assert.equal(ch.replyByChat("Y", "[Chat: Y] hi"), 0);
+    // resolved-but-unreached session falls back to the chat subscription
+    assert.equal(ch.reply("other", "[Chat: X] again", undefined, "CaseLeaf"), 1);
+  });
+  it("subscribe frame parses chats", () => {
+    const r: any = parseClientFrame(JSON.stringify({ v: 1, type: "subscribe", sessions: [], chats: [{ title: "X", session: "S" }, { bad: 1 }] }));
+    assert.deepEqual(r.frame.chats, [{ title: "X", session: "S" }]);
+  });
+});
