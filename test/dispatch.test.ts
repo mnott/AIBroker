@@ -1061,3 +1061,53 @@ test("a naming failure does not change the dispatch outcome", async () => {
   }));
   assert.equal(r.outcome, "spawned");
 });
+
+// ── Due-aware redrive gate (2026-12-11: Rolodex daily re-sent after completion) ──
+async function dueRecord(id: string, due: string): Promise<void> {
+  const first = await dispatch("whazaa", `[Task] sweep\n\nDue: ${due}\n\n[todoist:${id} in:p1]`, {}, deps({
+    sessions: () => live("Whazaa"),
+    deliver: async () => "no-ack",
+  }));
+  const m = first.reason.match(/Recorded at (\S+queued-dispatches\S+\.json)/);
+  assert.ok(m);
+  const old = new Date(Date.now() - 10 * 60 * 1000);
+  utimesSync(m[1], old, old);
+}
+
+async function redriveWith(f: typeof fetch): Promise<boolean> {
+  let sent = false;
+  await redriveQueuedDispatches(deps({
+    sessions: () => live("Whazaa"),
+    deliver: async () => { sent = true; return "ok"; },
+    todoistFetch: f,
+  }));
+  return sent;
+}
+
+test("redrive due-gate: alphanumeric task id, completed task -> dropped", async () => {
+  cleanQueuedDir(); cleanTranscripts();
+  await dueRecord("6j8PwQ9QHjPJW73P", "2026-12-11T06:30:00");
+  assert.equal(await redriveWith(todoistTask({ content: "x", checked: true, due: { date: "2026-12-11T06:30:00" } })), false);
+  noRecordsLeft(); cleanQueuedDir();
+});
+
+test("redrive due-gate: current due differs from queued Due -> dropped", async () => {
+  cleanQueuedDir(); cleanTranscripts();
+  await dueRecord("6j8PwQ9QHjPJW73P", "2026-12-11T06:30:00");
+  assert.equal(await redriveWith(todoistTask({ content: "x", due: { date: "2026-12-12T06:30:00" } })), false);
+  noRecordsLeft(); cleanQueuedDir();
+});
+
+test("redrive due-gate: same due and open -> redriven", async () => {
+  cleanQueuedDir(); cleanTranscripts();
+  await dueRecord("6j8PwQ9QHjPJW73P", "2026-12-11T06:30:00");
+  assert.equal(await redriveWith(todoistTask({ content: "x", due: { date: "2026-12-11T06:30:00" } })), true);
+  cleanQueuedDir();
+});
+
+test("redrive due-gate: todoist error (500) -> redriven", async () => {
+  cleanQueuedDir(); cleanTranscripts();
+  await dueRecord("6j8PwQ9QHjPJW73P", "2026-12-11T06:30:00");
+  assert.equal(await redriveWith(todoistTask({ error: "boom" }, 500)), true);
+  cleanQueuedDir();
+});

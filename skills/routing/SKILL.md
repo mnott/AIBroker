@@ -32,7 +32,7 @@ description: >
 - Act on it. Answer questions with `todoist_reply` using the id from the `[todoist:<taskId> in:<projectId>]` trailer — the asker is on a phone.
 - File follow-ups into that same `in:` project. Never create a project named after your alias — a human-readable one already exists (`todoist_ingress` action `resolve`).
 - Leave the task open; the asker closes it.
-- `[Task]` is a work order, not a question — the sender has exited, no reply channel. Close it (`pai task done <id>`) when done; if blocked or you disagree, file back with `pai task add`. The task body wins on conflict.
+- `[Task]` is a work order, not a question — the sender has exited, no reply channel. Close it (`pai task done <id> --due <the Due ISO from the task text>`) when done; if blocked or you disagree, file back with `pai task add`. The task body wins on conflict.
 - `[Task:comment]` is a correction to work in flight, not a new order — adjust, don't restart. Same trailer, same reply route.
 - A task filed into an ingress project fires `item:added` and comes back to you as a new order — use `todoist_task`, marked so that echo drops. Scheduling your own future work is fine (`reminder:fired` still delivers). Raw Todoist tools only for projects that reach nobody else.
 
