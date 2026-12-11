@@ -203,7 +203,7 @@ export class AppChannel {
   }
 
   /** Number of panes reached (0 = dropped). Chat title is read from a leading `[Chat: <title>]` in text. */
-  reply(sessionId: string, text: string, inReplyTo?: string, app?: string, images?: { name: string; mime: string; data: string }[]): number {
+  reply(sessionId: string, text: string, inReplyTo?: string, app?: string, images?: { name: string; mime: string; data: string }[], extra: Pane[] = []): number {
     let n = 0;
     let targets = this.targets(sessionId);
     const chat = chatTitle(text);
@@ -213,7 +213,7 @@ export class AppChannel {
       const inSession = targets.filter((p) => byChat.includes(p));
       targets = inSession.length ? inSession : byChat.length ? byChat : targets;
     }
-    for (const p of this.panes) if (p.subs?.has(sessionId) && !targets.includes(p)) targets = [...targets, p];
+    for (const p of this.panes) if ((p.subs?.has(sessionId) || extra.includes(p)) && !targets.includes(p)) targets = [...targets, p];
     for (const p of targets) {
       if (app && p.app !== app) continue;
       try { p.conn.send({ v: 1, type: "reply", session: this.sent.get(p)?.get(sessionId) ?? sessionId, text, ...(inReplyTo && { inReplyTo }), ...(images?.length ? { images } : {}) }); n++; } catch { /* dead conn */ }
@@ -222,6 +222,28 @@ export class AppChannel {
       const known = [...this.panes].map((p) => `${p.paneId}:${[...(p.subs ?? [])].join("|")}`).join(",");
       log(`[AppChannel] reply from ${sessionId} chat=${chat ?? ""} reached 0 panes (known panes: ${known})`);
     }
+    return n;
+  }
+
+  /**
+   * Like reply, but subscription entries that are names/aliases are resolved now (same resolver as `message`),
+   * so a restarted session with a new id still reaches panes subscribed by name.
+   */
+  async replyResolved(sessionId: string, text: string, inReplyTo?: string, app?: string, images?: { name: string; mime: string; data: string }[]): Promise<number> {
+    const extra: Pane[] = [];
+    const cache = new Map<string, string | "ambiguous" | null>();
+    const cand: string[] = [];
+    for (const p of this.panes) {
+      for (const e of p.subs ?? []) {
+        if (e === sessionId) continue;
+        let r = cache.get(e);
+        if (r === undefined) { try { r = await this.resolveSession(e); } catch { r = null; } cache.set(e, r); }
+        if (r === sessionId) { if (!extra.includes(p)) extra.push(p); }
+        else if (typeof r === "string" && r !== "ambiguous") cand.push(`${e}->${r}`);
+      }
+    }
+    const n = this.reply(sessionId, text, inReplyTo, app, images, extra);
+    if (n === 0) log(`[AppChannel] reply miss from ${sessionId}: resolved subscription candidates [${cand.join(",")}]`);
     return n;
   }
 

@@ -2049,7 +2049,7 @@ export function registerCoreHandlers(
     const tmuxStable = req.tmuxPane ? (aibrokerIdForPane(req.tmuxPane) ?? req.tmuxPane) : undefined;
     const sessionId = tmuxStable || callerSessionId || lastRoutedSessionId || activeItermSessionId || undefined;
     if (!sessionId) return { ok: false, error: "app_send: cannot resolve the session" };
-    const reached = getAppChannel().reply(sessionId, text, undefined, app);
+    const reached = await getAppChannel().replyResolved(sessionId, text, undefined, app);
     if (reached === 0) return { ok: false, error: `no pane of ${app} is listening` };
     return { ok: true, result: { sent: true, panes: reached } };
   });
@@ -2068,7 +2068,7 @@ export function registerCoreHandlers(
     const tmuxStable = req.tmuxPane ? (aibrokerIdForPane(req.tmuxPane) ?? req.tmuxPane) : undefined;
     const sessionId = tmuxStable || callerSessionId || lastRoutedSessionId || activeItermSessionId || undefined;
     if (!sessionId) return { ok: false, error: "pane_reply: cannot resolve the session" };
-    const reached = getAppChannel().reply(sessionId, out, undefined, app, images);
+    const reached = await getAppChannel().replyResolved(sessionId, out, undefined, app, images);
     if (reached === 0) return { ok: false, error: "pane_reply: no pane is listening" };
     return { ok: true, result: { sent: true, panes: reached } };
   });
