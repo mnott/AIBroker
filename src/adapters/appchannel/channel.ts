@@ -3,6 +3,7 @@
  * Document actions are never applied here: the app applies them after the user approves.
  */
 import { randomUUID } from "node:crypto";
+import { log } from "../../core/log.js";
 import { macEquals } from "../pailot/ble-crypto.js";
 import { formatInbound, type ActionSpec, type ClientFrame, type HubFrame } from "./protocol.js";
 
@@ -72,12 +73,34 @@ export class AppChannel {
     for (const t of toks ?? []) if (macEquals(hello.token, t)) ok = true;
     if (!toks || !ok) { conn.send(err("auth", "authentication failed")); return null; }
     const pane: Pane = { conn, app: hello.app, paneId: hello.paneId, stamps: [], ...(hello.name && { name: hello.name }) };
+    // Reconnect with the same paneId (e.g. plugin reload): the new socket supersedes the old pane and
+    // inherits its routing state, so a late close of the old socket cannot affect the new registration.
+    for (const old of [...this.panes]) {
+      if (old.app !== pane.app || old.paneId !== pane.paneId) continue;
+      if (old.subs) pane.subs = new Set(old.subs);
+      if (old.active !== undefined) pane.active = old.active;
+      this.migrate(old, pane);
+    }
     this.panes.add(pane);
+    log(`[AppChannel] pane ${pane.paneId} ${pane.app}/${pane.name ?? ""} hello`);
     conn.send({ v: 1, type: "ready" });
     return pane;
   }
 
+  private migrate(old: Pane, pane: Pane): void {
+    this.panes.delete(old);
+    const sent = this.sent.get(old);
+    if (sent) { this.sent.delete(old); this.sent.set(pane, sent); }
+    for (const m of [...this.lastSpoke.values(), ...this.lastChat.values()]) {
+      const at = m.get(old);
+      if (at !== undefined) { m.delete(old); m.set(pane, at); }
+    }
+    for (const p of this.pending.values()) if (p.panes.delete(old)) p.panes.add(pane);
+  }
+
+  /** Only removes state owned by this pane object; a superseded pane is already gone. */
   unregister(pane: Pane): void {
+    if (this.panes.has(pane)) log(`[AppChannel] pane ${pane.paneId} ${pane.app}/${pane.name ?? ""} close`);
     this.panes.delete(pane);
     this.sent.delete(pane);
     for (const m of this.lastSpoke.values()) m.delete(pane);
@@ -91,6 +114,7 @@ export class AppChannel {
   /** Replace the pane's subscribed sessions (replies from them reach the pane without a prior send). */
   handleSubscribe(pane: Pane, f: { sessions: string[]; active?: string }): void {
     pane.subs = new Set(f.sessions);
+    log(`[AppChannel] pane ${pane.paneId} ${pane.app}/${pane.name ?? ""} subscribe [${f.sessions.join(",")}]`);
     if (f.active !== undefined) pane.active = f.active; else delete pane.active;
   }
 
@@ -193,6 +217,10 @@ export class AppChannel {
     for (const p of targets) {
       if (app && p.app !== app) continue;
       try { p.conn.send({ v: 1, type: "reply", session: this.sent.get(p)?.get(sessionId) ?? sessionId, text, ...(inReplyTo && { inReplyTo }), ...(images?.length ? { images } : {}) }); n++; } catch { /* dead conn */ }
+    }
+    if (n === 0) {
+      const known = [...this.panes].map((p) => `${p.paneId}:${[...(p.subs ?? [])].join("|")}`).join(",");
+      log(`[AppChannel] reply from ${sessionId} chat=${chat ?? ""} reached 0 panes (known panes: ${known})`);
     }
     return n;
   }
