@@ -564,3 +564,35 @@ export function prewarmWhisperServer(env: NodeJS.ProcessEnv = process.env): void
   keepWarmTimer = setInterval(() => { void keepWarmTick(env, model); }, 30_000);
   keepWarmTimer.unref();
 }
+
+export interface SttVerbDeps {
+  transcribeFile: (path: string, d?: SttDeps, opts?: TranscribeOpts) => Promise<SttResult>;
+  allowedLangs: () => string[];
+}
+
+/** Hub IPC verb `stt_transcribe`: wraps transcribeFile; langs outside the allowed set yield empty text. */
+export async function sttTranscribeVerb(
+  params: { path?: unknown; language?: unknown } | undefined,
+  deps: SttVerbDeps = { transcribeFile, allowedLangs: () => allowedLangs() },
+): Promise<{ ok: true; result: Record<string, unknown> } | { ok: false; error: string }> {
+  const path = params?.path;
+  if (typeof path !== "string" || !path) return { ok: false, error: "path (string) is required" };
+  const language = typeof params?.language === "string" && params.language ? params.language : undefined;
+  try {
+    const r = await deps.transcribeFile(path, undefined, language ? { language } : {});
+    const allowed = deps.allowedLangs();
+    const lang = r.lang ?? null;
+    const outOfSet = lang !== null && !allowed.includes(lang);
+    return { ok: true, result: {
+      text: outOfSet ? "" : r.text,
+      lang,
+      langProb: r.langProb ?? null,
+      noSpeech: outOfSet ? true : !!r.noSpeech,
+      allowed,
+      backend: r.backend,
+      elapsedMs: r.elapsedMs,
+    } };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}

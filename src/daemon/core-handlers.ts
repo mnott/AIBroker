@@ -54,6 +54,7 @@ import { claimItermSessionName, applyItermVisuals } from "./session-naming.js";
 import { setItermSessionVar, setItermTabName, setItermBadge, revealItermSession } from "../adapters/iterm/sessions.js";
 import { discoverLiveSessions, snapIsClaude } from "../core/session-discovery.js";
 import { log } from "../core/log.js";
+import { sttTranscribeVerb } from "../core/stt.js";
 import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2915,6 +2916,8 @@ export function registerCoreHandlers(
    * before; anything else is never typed, and external group mail has already
    * been deposited when this returns.
    */
+  server.on("stt_transcribe", async (req) => sttTranscribeVerb(req.params as { path?: unknown; language?: unknown }));
+
   server.on("whatsapp_inbound", async (req) => {
     const p = req.params as Partial<InboundWhatsApp> & { designatedChats?: string[] };
     if (typeof p.chatJid !== "string" || typeof p.text !== "string") return { ok: false, error: "chatJid and text are required" };
