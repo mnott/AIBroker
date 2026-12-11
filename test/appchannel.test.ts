@@ -491,3 +491,33 @@ describe("hello name prefix", () => {
     assert.equal(deliver.mock.calls[0].arguments[1], "[PAI Vault] yo");
   });
 });
+
+describe("reconnect with the same paneId", () => {
+  it("old socket closing after the new hello does not drop the new registration", () => {
+    const { ch } = mk();
+    const A = pane(ch);
+    ch.handleSubscribe(A.p, { sessions: ["s1"] });
+    const B = pane(ch); // same paneId, new socket; hello arrives before old close
+    ch.handleSubscribe(B.p, { sessions: ["s1"] });
+    ch.unregister(A.p); // late close of old socket
+    assert.equal(ch.reply("s1", "hi", undefined, "CaseLeaf"), 1);
+    assert.equal(B.c.sent.filter((f) => f.type === "reply").length, 1);
+    assert.equal(A.c.sent.filter((f) => f.type === "reply").length, 0);
+  });
+  it("new socket inherits subscriptions when it does not resubscribe", () => {
+    const { ch } = mk();
+    const A = pane(ch);
+    ch.handleSubscribe(A.p, { sessions: ["s1"] });
+    const B = pane(ch);
+    ch.unregister(A.p);
+    assert.equal(ch.reply("s1", "hi", undefined, "CaseLeaf"), 1);
+    assert.equal(B.c.sent.filter((f) => f.type === "reply").length, 1);
+  });
+  it("plain disconnect reaches no pane", () => {
+    const { ch } = mk();
+    const A = pane(ch);
+    ch.handleSubscribe(A.p, { sessions: ["s1"] });
+    ch.unregister(A.p);
+    assert.equal(ch.reply("s1", "hi", undefined, "CaseLeaf"), 0);
+  });
+});
