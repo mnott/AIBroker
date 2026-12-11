@@ -926,7 +926,9 @@ async function queuedDispatchConsumed(
 /** How far the due date may legitimately sit past queueing: a trigger fires ON its due time, so anything further is a new occurrence. */
 const REDRIVE_DUE_TOLERANCE_MS = 60 * 60 * 1000;
 
-const TODOIST_TRAILER = /\[todoist:(\d+)(?:\s+in:[^\]]*)?\]/;
+const DUE_IN_MESSAGE = /\bDue:\s*(\d{4}-\d{2}-\d{2}(?:T[\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?)/;
+
+const TODOIST_TRAILER = /\[todoist:([A-Za-z0-9_-]+)(?:\s+in:[^\]]*)?\]/;
 
 /**
  * Why this record's todoist task makes a redrive stale, or undefined when the
@@ -941,7 +943,18 @@ async function staleTodoistTrailer(
   try {
     const { fetchParentTask } = await import("./todoist-reply.js");
     const parent = await fetchParentTask(taskId, fetchImpl);
-    const due = parent.due?.date ? Date.parse(parent.due.date) : NaN;
+    if (parent.checked) return `task ${taskId} is completed — the order was already closed`;
+    // The Due the order was queued with: if the task's current due differs, the
+    // occurrence it ordered has been closed and the task moved on.
+    const queuedDue = DUE_IN_MESSAGE.exec(record.message)?.[1];
+    const currentDue = parent.due?.date;
+    if (queuedDue && currentDue) {
+      const a = Date.parse(queuedDue);
+      const b = Date.parse(currentDue);
+      const differs = Number.isFinite(a) && Number.isFinite(b) ? a !== b : queuedDue !== currentDue;
+      if (differs) return `task ${taskId} is now due ${currentDue}, the order was for ${queuedDue} — that occurrence is closed`;
+    }
+    const due = currentDue ? Date.parse(currentDue) : NaN;
     if (Number.isFinite(due) && due > record.createdAt + REDRIVE_DUE_TOLERANCE_MS) {
       return `task ${taskId} is due ${parent.due?.date}, well past the ${new Date(record.createdAt).toISOString()} it was queued at — the occurrence advanced, the run already happened`;
     }

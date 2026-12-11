@@ -38,6 +38,8 @@ export interface ParentTask {
    * completion later reads as a fresh human tick.
    */
   due?: { date?: string; is_recurring?: boolean };
+  /** True when the task (occurrence) has been completed. */
+  checked?: boolean;
 }
 
 /**
@@ -61,7 +63,7 @@ export async function fetchParentTask(
   const raw = await res.text();
   if (!res.ok) throw new Error(`task lookup failed with ${res.status}: ${raw.slice(0, 200)}`);
 
-  let t: { content?: string; project_id?: string; labels?: unknown[]; due?: ParentTask["due"] };
+  let t: { content?: string; project_id?: string; labels?: unknown[]; due?: ParentTask["due"]; checked?: boolean; completed_at?: string | null };
   try {
     t = JSON.parse(raw) as typeof t;
   } catch {
@@ -72,6 +74,7 @@ export async function fetchParentTask(
     projectId: t.project_id ?? "",
     labels: Array.isArray(t.labels) ? t.labels.map(String) : [],
     due: t.due,
+    checked: t.checked === true || Boolean(t.completed_at),
   };
 }
 

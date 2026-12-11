@@ -1196,7 +1196,11 @@ export async function processResolvedEvent(
     // follow-up otherwise has to guess which project is "its own", and a
     // guess from its alias creates a second project the user never sees.
     const fromProject = String(event.event_data?.project_id ?? "");
-    const delivered = `${decision.body}${twinWarning}\n\n[todoist:${decision.taskId}${fromProject ? ` in:${fromProject}` : ""}]`;
+    // The occurrence's due rides along so the session can pass it to
+    // `pai task done --due`, and so a later redrive can tell it went stale.
+    const dueDate = (event.event_data?.due as { date?: string } | undefined)?.date;
+    const dueLine = dueDate && !/\bDue:/.test(decision.body) ? `\n\nDue: ${dueDate}` : "";
+    const delivered = `${decision.body}${dueLine}${twinWarning}\n\n[todoist:${decision.taskId}${fromProject ? ` in:${fromProject}` : ""}]`;
     const r = await deps.deliver(decision.project, delivered,
       isComment ? { prefix: "[Task:comment]" } : undefined);
     // Remember who took it, so a later comment reaches the same session.
