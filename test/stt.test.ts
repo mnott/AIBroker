@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   transcribeFile, resolveCppModel, wavConvertArgs, cliArgs, SttAudioError, VOICEINK_MODEL_REL,
-  isHallucination, noSpeechReply, wavStats, syncWhisperServerModel, keepWarmTick, type SttDeps,
+  sttTranscribeVerb, isHallucination, noSpeechReply, wavStats, syncWhisperServerModel, keepWarmTick, type SttDeps,
 } from "../src/core/stt.js";
 
 const PROBE_OK = JSON.stringify({ streams: [{ codec_name: "aac" }], format: { duration: "4.2" } });
@@ -234,5 +234,24 @@ describe("keepWarmTick", () => {
     const calls: string[] = [];
     await keepWarmTick({}, "/m/old.bin", mkDeps(false, calls));
     assert.deepEqual(calls, ["stop", "ensure:/m/new.bin"]);
+  });
+});
+
+describe("sttTranscribeVerb", () => {
+  const res = (o: object) => ({ text: "hallo", backend: "whisper-cli" as const, model: "m", audioSec: 1, elapsedMs: 5, ...o });
+  const mk = (o: object) => ({ transcribeFile: async () => res(o), allowedLangs: () => ["de", "en"] });
+  it("returns transcribeFile output", async () => {
+    const r = await sttTranscribeVerb({ path: "/a.m4a" }, mk({ lang: "de", langProb: 0.9 }));
+    assert.deepEqual(r, { ok: true, result: { text: "hallo", lang: "de", langProb: 0.9, noSpeech: false, allowed: ["de", "en"], backend: "whisper-cli", elapsedMs: 5 } });
+  });
+  it("errors on missing path and audio errors", async () => {
+    assert.equal((await sttTranscribeVerb({}, mk({}))).ok, false);
+    const r = await sttTranscribeVerb({ path: "/x" }, { transcribeFile: async () => { throw new SttAudioError("audio file missing: /x"); }, allowedLangs: () => [] });
+    assert.deepEqual(r, { ok: false, error: "audio file missing: /x" });
+  });
+  it("empties out-of-set lang", async () => {
+    const r = await sttTranscribeVerb({ path: "/a" }, mk({ lang: "ru", langProb: 0.8 }));
+    assert.equal(r.ok && r.result.text, "");
+    assert.equal(r.ok && r.result.noSpeech, true);
   });
 });
