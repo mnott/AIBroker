@@ -1411,7 +1411,7 @@ server.tool(
   },
   async ({ chat, text, images, progress, app, session }) => {
     try {
-      const r = await hub.call_raw("pane_reply", { chat, text, images, progress, app, cwd: process.cwd(), sessionId: session ?? getSessionId() }) as any;
+      const r = await hub.call_raw("pane_reply", { chat, text, images, progress, app, sessionId: session ?? getSessionId() }) as any;
       return ok(`Sent to ${r?.panes ?? 1} pane(s).`);
     } catch (e) { return err(e); }
   },

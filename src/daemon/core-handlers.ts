@@ -47,7 +47,7 @@ import { dropSessionMemo, snapshotAllSessions, typeIntoSession, setSessionTitle,
 import { sameClaudeSession } from "../core/claude-attach.js";
 import { resolveSelfSessionId, readPaiSessionMap, paneSuffix } from "./pai-session-map.js";
 import { readClaudeRegistry, isNativePeer } from "../core/native-peers.js";
-import { sessionByCwd, matchSession, matchAllSessions, resolveCallerSession, cwdMatches, displayName, labelOf, selfSendError } from "../core/session-match.js";
+import { matchSession, matchAllSessions, resolveCallerSession, cwdMatches, displayName, labelOf, selfSendError } from "../core/session-match.js";
 import { audit, noteInbound } from "./audit.js";
 import type { IpcRequest } from "../types/ipc.js";
 import { claimItermSessionName, applyItermVisuals } from "./session-naming.js";
@@ -2040,20 +2040,14 @@ export function registerCoreHandlers(
     }
   });
 
-  /** Registered session whose cwd equals the caller's cwd (callers without ITERM_SESSION_ID). */
-  async function sessionForCwd(cwd: string | undefined): Promise<string | undefined> {
-    if (!cwd) return undefined;
-    try { return sessionByCwd(cwd, await snapshotAllSessions()); } catch { return undefined; }
-  }
-
   /**
    * app_send — answer app panes (appchannel) only; never reaches the PAILot phone app.
    */
   server.on("app_send", async (req) => {
-    const { app, text, sessionId: callerSessionId, cwd } = req.params as { app?: string; text?: string; sessionId?: string; cwd?: string };
+    const { app, text, sessionId: callerSessionId } = req.params as { app?: string; text?: string; sessionId?: string };
     if (!app || !text) return { ok: false, error: "app and text are required" };
     const tmuxStable = req.tmuxPane ? (aibrokerIdForPane(req.tmuxPane) ?? req.tmuxPane) : undefined;
-    const sessionId = tmuxStable || callerSessionId || await sessionForCwd(cwd) || lastRoutedSessionId || activeItermSessionId || undefined;
+    const sessionId = tmuxStable || callerSessionId || lastRoutedSessionId || activeItermSessionId || undefined;
     if (!sessionId) return { ok: false, error: "app_send: cannot resolve the session" };
     const reached = await getAppChannel().replyResolved(sessionId, text, undefined, app);
     if (reached === 0) return { ok: false, error: `no pane of ${app} is listening` };
@@ -2064,7 +2058,7 @@ export function registerCoreHandlers(
    * pane_reply — generic answer to an app pane that addressed the session with a `[Chat: <title>]` header.
    */
   server.on("pane_reply", async (req) => {
-    const { chat, text, progress, app, images: imagePaths, sessionId: callerSessionId, cwd } = req.params as { chat?: string; text?: string; images?: string[]; progress?: { n: number; m: number }; app?: string; sessionId?: string; cwd?: string };
+    const { chat, text, progress, app, images: imagePaths, sessionId: callerSessionId } = req.params as { chat?: string; text?: string; images?: string[]; progress?: { n: number; m: number }; app?: string; sessionId?: string };
     let out: string;
     let images: Awaited<ReturnType<typeof loadPaneImages>> = [];
     try {
@@ -2072,15 +2066,9 @@ export function registerCoreHandlers(
       out = paneReplyText(chat ?? "", (text ?? "").trim() || (images.length ? "(image)" : ""), progress);
     } catch (e) { return { ok: false, error: `pane_reply: ${e instanceof Error ? e.message : String(e)}` }; }
     const tmuxStable = req.tmuxPane ? (aibrokerIdForPane(req.tmuxPane) ?? req.tmuxPane) : undefined;
-    const byCwd = tmuxStable || callerSessionId ? undefined : await sessionForCwd(cwd);
-    if (byCwd) log(`pane_reply: session resolved by cwd ${cwd} -> ${byCwd.slice(0, 8)}`);
-    const sessionId = tmuxStable || callerSessionId || byCwd || lastRoutedSessionId || activeItermSessionId || undefined;
-    let reached = sessionId ? await getAppChannel().replyResolved(sessionId, out, undefined, app, images) : 0;
-    if (reached === 0) {
-      reached = getAppChannel().replyByChat(out, app, images);
-      if (reached > 0) log(`pane_reply: fallback by chat title "${chat}" reached ${reached} pane(s)`);
-    }
-    if (!sessionId && reached === 0) return { ok: false, error: "pane_reply: cannot resolve the session" };
+    const sessionId = tmuxStable || callerSessionId || lastRoutedSessionId || activeItermSessionId || undefined;
+    if (!sessionId) return { ok: false, error: "pane_reply: cannot resolve the session" };
+    const reached = await getAppChannel().replyResolved(sessionId, out, undefined, app, images);
     if (reached === 0) return { ok: false, error: "pane_reply: no pane is listening" };
     return { ok: true, result: { sent: true, panes: reached } };
   });

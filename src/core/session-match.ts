@@ -251,11 +251,3 @@ export function selfSendError(senderId: string | undefined, targetId: string, se
   if (!senderId || senderId !== targetId) return null;
   return `Refused: sender "${senderName}" and target "${targetName}" are the same session (${targetId.slice(0, 8)}). A session cannot send to itself.`;
 }
-
-/** The one live session whose cwd equals `cwd` exactly (trailing slashes ignored); undefined when none or several. */
-export function sessionByCwd(cwd: string | undefined, live: { id: string; cwd?: string | null }[]): string | undefined {
-  const norm = (c: string) => c.replace(/\/+$/, "");
-  if (!cwd) return undefined;
-  const hits = live.filter((s) => s.cwd && norm(s.cwd) === norm(cwd));
-  return hits.length === 1 ? hits[0].id : undefined;
-}
