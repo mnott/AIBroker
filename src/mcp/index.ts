@@ -227,7 +227,7 @@ const server = new McpServer(
       "- No prefix = terminal: reply in the terminal only, never call a send/tts tool.",
       "- Prefixed = channel: reply with the tool for that prefix. `[Whazaa]` `whatsapp_send`, `[Telex]` `telegram_send`, `[PAILot]` `pailot_send`, `[<App>]`/`[<App>:doc …]` (app pane) `app_send(app=<App>)`; `[Chat: <title>]`-headed app messages are answered with `pane_reply(chat=<title>, text=...)`; `:voice` variants use the matching `_tts` tool, never `_send`.",
       "- `[Session:NAME]`: reply via `aibroker_send_to_session(target=NAME, message=...)`.",
-      "- `[Task]` is a work order (close with `pai task done <id> --due <the Due ISO from the task text>`; omit --due only if the task has none); `[Task:comment]` is a correction; `[Keepalive]` needs no tools.",
+      "- `[Task]` is a work order (close with `pai task done <id> --due <the Due ISO from the task text>`; omit --due only if the task has none; operator to-do? `pai task release <id>` and add label operator); `[Task:comment]` is a correction; `[Keepalive]` needs no tools.",
       "- Never open a blocking interactive prompt for a channel message; decide it or ask on the source channel.",
       "- Strip the prefix, match the medium (text in, text out; voice in, voice out), no markdown in `_tts` calls.",
     ].join("\n"),
