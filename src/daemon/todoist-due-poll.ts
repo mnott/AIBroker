@@ -27,6 +27,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { loadJson, saveJson } from "../core/json-store.js";
 import { log } from "../core/log.js";
+import { isOperatorOwned } from "./todoist-labels.js";
 import { getAccessToken } from "./todoist-oauth.js";
 
 const FILE = join(homedir(), ".aibroker", "todoist-due-handled.json");
@@ -119,6 +120,8 @@ export interface DuePollDeps {
   now?: () => Date;
   maxOverdueDays?: number;
   runningLabel: string;
+  /** Drop a stray claim from an operator-owned task (best effort). */
+  releaseClaim?: (task: DueTask) => Promise<void>;
 }
 
 export interface DuePollDecision { task: DueTask; action: "dispatch" | "skip"; why: string }
@@ -136,7 +139,9 @@ export async function planDuePoll(deps: DuePollDeps): Promise<DuePollDecision[]>
     for (const task of tasks) {
       if (!task.due) continue;
       if (!isDueNow(task.due, now, deps.maxOverdueDays)) continue;
-      if (task.labels.some((l) => l.toLowerCase() === deps.runningLabel)) {
+      if (isOperatorOwned(task.labels)) {
+        decisions.push({ task, action: "skip", why: "operator-owned" });
+      } else if (task.labels.some((l) => l.toLowerCase() === deps.runningLabel)) {
         decisions.push({ task, action: "skip", why: `in flight (${deps.runningLabel})` });
       } else if (isDueHandled(dueKey(task.id, task.due))) {
         decisions.push({ task, action: "skip", why: "already handled for this due date" });
@@ -157,6 +162,12 @@ export async function runDuePoll(deps: DuePollDeps): Promise<DuePollDecision[]> 
   try {
     const decisions = await planDuePoll(deps);
     for (const d of decisions) {
+      if (d.why === "operator-owned") {
+        if (deps.releaseClaim && d.task.labels.some((l) => l.toLowerCase() === deps.runningLabel)) {
+          try { await deps.releaseClaim(d.task); } catch { /* retried next tick */ }
+        }
+        continue;
+      }
       if (d.action !== "dispatch") continue;
       let outcome: string | undefined;
       try { outcome = await deps.handle(d.task); } catch (e) {

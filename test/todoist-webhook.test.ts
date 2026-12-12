@@ -727,3 +727,31 @@ test("item:updated moving a task into another owner's project updates the rememb
   assert.deepEqual(calls, [], "an already routable task is not delivered again");
   assert.deepEqual(ownerRecordOf("task-move"), { owner: "pai", projectId: PAI_PROJ });
 });
+
+// ── operator-owned to-dos ────────────────────────────────────────────────────
+
+test("operator task is not routed, case-insensitively, and the webhook sink gets nothing", async () => {
+  const { processResolvedEvent } = await import("../src/daemon/todoist-webhook.js");
+  const { calls, deps } = sink();
+  assert.equal(route(task({ labels: ["Operator", "pai:whazaa"] }), cfg).act, false);
+  await processResolvedEvent(task({ labels: ["OPERATOR", "pai:whazaa", "pai-running"] }), cfg, deps);
+  assert.deepEqual(calls, [], "operator to-do must not be dispatched");
+});
+
+test("due poll: operator task due now is not dispatched; its claim is released on the tick", async () => {
+  const { runDuePoll } = await import("../src/daemon/todoist-due-poll.js");
+  const due = { date: new Date(Date.now() - 60_000).toISOString(), is_recurring: false };
+  const mk = (id: string, labels: string[]) => ({ id, content: "x", project_id: INGRESS, labels, due });
+  const handled: string[] = [];
+  const released: string[] = [];
+  const decisions = await runDuePoll({
+    projectIds: async () => [INGRESS],
+    listTasks: async () => [mk("op-1", ["operator"]), mk("op-2", ["Operator", "pai-running"])] as never,
+    handle: async (t) => { handled.push(t.id); return "delivered"; },
+    runningLabel: "pai-running",
+    releaseClaim: async (t) => { released.push(t.id); },
+  });
+  assert.deepEqual(handled, []);
+  assert.ok(decisions.every((d) => d.action === "skip"));
+  assert.deepEqual(released, ["op-2"]);
+});

@@ -28,6 +28,7 @@
  * them sends whoever reads the result looking in the wrong place.
  */
 
+import { isOperatorOwned } from "./todoist-labels.js";
 import { mkdirSync, writeFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -943,6 +944,7 @@ async function staleTodoistTrailer(
   try {
     const { fetchParentTask } = await import("./todoist-reply.js");
     const parent = await fetchParentTask(taskId, fetchImpl);
+    if (isOperatorOwned(parent.labels)) return `task ${taskId} is operator-owned — not for a session`;
     if (parent.checked) return `task ${taskId} is completed — the order was already closed`;
     // The Due the order was queued with: if the task's current due differs, the
     // occurrence it ordered has been closed and the task moved on.

@@ -48,6 +48,7 @@ import {
   PENDING_MAX_AGE_MS, type PendingEvent,
 } from "./todoist-pending.js";
 import { isPaused } from "./todoist-pause.js";
+import { OPERATOR_LABEL, isOperatorOwned } from "./todoist-labels.js";
 
 const __a2a_dirname = dirname(fileURLToPath(import.meta.url));
 function a2aPackageVersion(): string {
@@ -119,6 +120,22 @@ export const AGENT_MARK = "🤖";
  * both fire for one tick.
  */
 export const RUNNING_LABEL = "pai-running";
+
+export { OPERATOR_LABEL, isOperatorOwned };
+
+/** Drop a stray pai-running claim from an operator task. Best effort. */
+export async function releaseOperatorClaim(taskId: string, labels: readonly unknown[] | undefined): Promise<boolean> {
+  if (!Array.isArray(labels) || !labels.some((l) => String(l).toLowerCase() === RUNNING_LABEL)) return false;
+  try {
+    const { setTaskLabel } = await import("./todoist-reply.js");
+    await setTaskLabel(taskId, RUNNING_LABEL, false);
+    log(`todoist-webhook: released ${RUNNING_LABEL} on operator task ${taskId}`);
+    return true;
+  } catch (err) {
+    log(`todoist-webhook: could not release ${RUNNING_LABEL} on operator task ${taskId} — ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
 
 /**
  * Is this task a click-to-run trigger rather than a piece of work?
@@ -401,6 +418,10 @@ export function route(
   // the feature, and it stays untouched.
   if (isEcho && /^\*\*RUNNING\*\*\s*—/.test(content.trimStart())) {
     return { act: false, reason: "task-bus progress marker, not a work order" };
+  }
+
+  if (e.event_name !== "note:added" && isOperatorOwned(data.labels as unknown[] | undefined)) {
+    return { act: false, reason: "operator-owned to-do — not dispatched" };
   }
 
   const ACTIONABLE = new Set(["item:added", "item:completed", "reminder:fired", "note:added"]);
@@ -1024,6 +1045,11 @@ export async function processResolvedEvent(
     }
   }
 
+  if (event.event_name !== "note:added" && isOperatorOwned(event.event_data?.labels as unknown[] | undefined)) {
+    await releaseOperatorClaim(String(event.event_data?.id ?? ""), event.event_data?.labels as unknown[]);
+    return "ignored";
+  }
+
   const isComment = event.event_name === "note:added";
   const parentId = String(event.event_data?.id ?? "");
   const { ownerRecordOf, rememberOwner } = await import("./todoist-owners.js");
@@ -1298,6 +1324,7 @@ export function startDuePoll(cfg: WebhookConfig, deps: WebhookDeps): void {
           cfg, deps),
         maxOverdueDays,
         runningLabel: RUNNING_LABEL,
+        releaseClaim: (task) => releaseOperatorClaim(task.id, task.labels).then(() => undefined),
       });
       const n = decisions.filter((d) => d.action === "dispatch").length;
       if (n) log(`todoist-due-poll: handled ${n} due task(s)`);

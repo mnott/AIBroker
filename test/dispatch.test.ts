@@ -1111,3 +1111,20 @@ test("redrive due-gate: todoist error (500) -> redriven", async () => {
   assert.equal(await redriveWith(todoistTask({ error: "boom" }, 500)), true);
   cleanQueuedDir();
 });
+
+test("redrive: a record whose todoist task is operator-owned is dropped, not sent", async () => {
+  cleanQueuedDir();
+  cleanTranscripts();
+  await staleTrailerRecord();
+
+  let redriven = false;
+  await redriveQueuedDispatches(deps({
+    sessions: () => live("Whazaa"),
+    deliver: async () => { redriven = true; return "ok"; },
+    todoistFetch: todoistTask({ content: "Call the bank", labels: ["Operator"], due: { date: new Date(Date.now() - 3600 * 1000).toISOString() } }),
+  }));
+
+  assert.equal(redriven, false, "an operator to-do is never redriven");
+  noRecordsLeft();
+  cleanQueuedDir();
+});
