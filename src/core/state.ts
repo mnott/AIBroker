@@ -331,35 +331,6 @@ export function activeWaiters(now: number = Date.now()): string[] {
   return [...waiterSeen].filter(([, at]) => now - at <= WAITER_TTL_MS).map(([id]) => id);
 }
 
-// ── Channel subscribers ──
-// A session's own aibroker MCP server polls channel_poll; while its last poll is
-// recent the session receives mailbox content as channel events and no pointer
-// is typed. A dead process drops out when the TTL lapses.
-export const CHANNEL_TTL_MS = 6000;
-const channelSeen = new Map<string, number>();
-
-export function registerChannelSubscriber(ids: string | string[], now: number = Date.now()): void {
-  for (const id of asKeys(ids)) channelSeen.set(id, now);
-}
-
-export function hasLiveChannel(ids: string | string[] | undefined, now: number = Date.now()): boolean {
-  if (!ids) return false;
-  return asKeys(ids).some((id) => now - (channelSeen.get(id) ?? -Infinity) <= CHANNEL_TTL_MS);
-}
-
-export function dropChannelSubscriber(ids: string | string[]): void {
-  for (const id of asKeys(ids)) channelSeen.delete(id);
-}
-
-/** Per-message text, identical to what hooks/drain-mailbox.mjs prints. */
-export function channelText(m: MailboxMessage, now: number = Date.now()): string {
-  const when = m.timestamp ? new Date(m.timestamp).toLocaleTimeString("en-GB", { hour12: false }) : "";
-  const waited = m.timestamp ? Math.round((now - m.timestamp) / 60000) : null;
-  const age = waited !== null && waited >= 1 ? ` (waited ${waited} min)` : "";
-  const label = m.kind === "beat" ? "Keepalive" : `Session:${m.from}`;
-  return `[${label}] ${when}${age}\n${m.content}`;
-}
-
 // ── Message Dispatch ──
 
 export function dispatchIncomingMessage(body: string, timestamp: number): void {

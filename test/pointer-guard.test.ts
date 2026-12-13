@@ -144,24 +144,3 @@ test("send mode: unreadable pane is not typed", async () => {
   assert.deepEqual(r, { typed: false, reason: UNREADABLE_REASON });
   assert.deepEqual(f.typed, []);
 });
-
-// ── deliverWake: the single decision point (channel vs typed pointer) ──────
-import { deliverWake } from "../src/daemon/deliver.js";
-import { registerChannelSubscriber, dropChannelSubscriber, CHANNEL_TTL_MS } from "../src/core/state.js";
-
-test("deliverWake: live channel types nothing; no channel types the pointer; TTL expiry falls back", async () => {
-  const calls: string[] = [];
-  const typer = (async (_id: string, text: string) => { calls.push(text); return { typed: true, ack: "ok" }; }) as never;
-  const t0 = 1_000_000;
-  registerChannelSubscriber("wake-1", t0);
-  const live = await deliverWake("wake-1", "ptr", { typer, now: t0 + 10 });
-  assert.deepEqual(live, { typed: false, via: "channel" });
-  assert.equal(calls.length, 0);
-  const expired = await deliverWake("wake-1", "ptr", { typer, now: t0 + CHANNEL_TTL_MS + 1 });
-  assert.equal(expired.via, "typed");
-  assert.deepEqual(calls, ["ptr"]);
-  dropChannelSubscriber("wake-1");
-  const none = await deliverWake("wake-1", "ptr2", { typer, now: t0 + 20 });
-  assert.equal(none.via, "typed");
-  assert.deepEqual(calls, ["ptr", "ptr2"]);
-});

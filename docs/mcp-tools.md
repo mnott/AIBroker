@@ -303,7 +303,7 @@ Replay the last thing spoken to this session.
 
 ### `aibroker_send_to_session`
 
-Send a message to another iTerm2 session by depositing it into that session's AIBP mailbox and typing a one-line pointer into its terminal. When the target has a live MCP channel subscription (its aibroker MCP server is polling), no pointer is typed: the session receives the message as a channel event (`delivered: true, queued: true, via: "channel"`) and the mailbox holds it until acked. The full body is never typed — the target's own UserPromptSubmit hook drains the mailbox and shows it once. The receiving session can also read it via `aibroker_receive`. The `[Session:SENDER]` prefix is prepended by the hub — do not include it. Text to another Claude session is Agentish v2 (AG2); only text to the operator and to git is prose (`aibroker agentish spec` prints the format).
+Send a message to another iTerm2 session by depositing it into that session's AIBP mailbox and typing a one-line pointer into its terminal. The full body is never typed — the target's own UserPromptSubmit hook drains the mailbox and shows it once. The receiving session can also read it via `aibroker_receive`. The `[Session:SENDER]` prefix is prepended by the hub — do not include it. Text to another Claude session is Agentish v2 (AG2); only text to the operator and to git is prose (`aibroker agentish spec` prints the format).
 
 **Parameters:**
 
