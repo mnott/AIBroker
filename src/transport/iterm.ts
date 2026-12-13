@@ -10,12 +10,14 @@
 
 import { log } from "../core/log.js";
 import { resolveLaunchDir } from "../core/launch-dir.js";
+import { withChannelFlag } from "../core/claude-launch.js";
 import {
   isClaudeRunningInSession,
   pasteTextIntoSession,
   _internal,
   snapshotAllSessions,
   typeIntoSession,
+  watchDevChannelsDialog,
   withSessionJxa,
 } from "../adapters/iterm/core.js";
 
@@ -31,10 +33,10 @@ const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
 /** Shell line typed into a fresh tab. `resume` is the PAI-style restore start. */
 export function itermLaunchLine(opts: LaunchOptions): string {
   const dir = resolveLaunchDir(opts.dir);
-  if (!opts.resume) return `cd ${sq(dir)} && claude`;
+  if (!opts.resume) return withChannelFlag(`cd ${sq(dir)} && claude`);
   const ansiC = opts.name.replace(/'/g, "");
   const prompt = `$'/Name ${ansiC}'`;
-  return `cd ${sq(dir)} && claude --name ${sq(opts.name)} --dangerously-skip-permissions ${prompt}`;
+  return withChannelFlag(`cd ${sq(dir)} && claude --name ${sq(opts.name)} --dangerously-skip-permissions ${prompt}`);
 }
 
 export class ItermTransport implements SessionTransport {
@@ -94,6 +96,7 @@ export class ItermTransport implements SessionTransport {
   session.write({ text: "${esc}" });
   return session.id();`);
     if (!id) return null;
+    watchDevChannelsDialog(id.trim());
     return { id: id.trim(), transport: this.kind, where: "new iTerm2 tab" };
   }
 }

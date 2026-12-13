@@ -16,6 +16,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { log } from "../core/log.js";
+import { withChannelFlag } from "../core/claude-launch.js";
 import { loadJson, saveJson } from "../core/json-store.js";
 import { getPersistentNameForDir } from "../core/persistence.js";
 import { createClaudeSession } from "../adapters/iterm/sessions.js";
@@ -469,7 +470,7 @@ export function buildClaudeInvocation(
   const prompt = order
     ? shellEscape(order)
     : `$'/Name ${label.replace(/'/g, "")}'`;
-  return `claude ${claudeFlags} --name ${shellEscape(label)} ${prompt}`;
+  return withChannelFlag(`claude ${claudeFlags} --name ${shellEscape(label)} ${prompt}`);
 }
 
 export async function launchResolvedPaiProject(

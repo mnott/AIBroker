@@ -20,6 +20,7 @@ import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { log } from "../core/log.js";
 import { resolveBin } from "../core/bins.js";
+import { acceptDevChannelsDialog } from "../core/claude-launch.js";
 import { claudeArgs } from "./session-transport.js";
 import type { LaunchOptions, LaunchResult, ManagedSession, SendOptions, SessionTransport, TransportKind } from "./session-transport.js";
 
@@ -410,6 +411,10 @@ export class TmuxTransport implements SessionTransport {
     // Claude retitles its terminal; keep the name the session is addressed by
     // (pane option exists from tmux 3.5 — older servers reject it, harmlessly).
     await exec(["set-option", "-p", "-t", paneId, "allow-set-title", "off"]);
+    void acceptDevChannelsDialog({
+      read: () => this.capture(id),
+      enter: () => this.sendKeyAsync(id, "Enter"),
+    }).catch(() => false);
     return { id, transport: this.kind, where, attach };
   }
 }
