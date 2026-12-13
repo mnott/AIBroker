@@ -21,6 +21,7 @@
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { channelEnabled, readParentArgs, startChannelLoop } from "./channel.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
@@ -230,7 +231,9 @@ const server = new McpServer(
       "- `[Task]` is a work order (close with `pai task done <id> --due <the Due ISO from the task text>`; omit --due only if the task has none; operator to-do? `pai task release <id>` and add label operator); `[Task:comment]` is a correction; `[Keepalive]` needs no tools.",
       "- Never open a blocking interactive prompt for a channel message; decide it or ask on the source channel.",
       "- Strip the prefix, match the medium (text in, text out; voice in, voice out), no markdown in `_tts` calls.",
+      "- <channel source=\"aibroker\"> events are mailbox messages pushed to you; the text starts with the usual [Session:X]/[Task]/[Inbound:...] prefix, handle it exactly like a prefixed message (no terminal reply).",
     ].join("\n"),
+    capabilities: { experimental: { "claude/channel": {} } },
   },
 );
 
@@ -1537,6 +1540,18 @@ async function main() {
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
+
+  const sid = getSessionId();
+  if (sid && process.env.PAI_WORKER !== "1") {
+    const stop = startChannelLoop({
+      call: (m, p) => hub.call_raw(m, p),
+      notify: (params) => server.server.notification({ method: "notifications/claude/channel", params } as any),
+      enabled: channelEnabled(readParentArgs()),
+      sessionId: sid,
+    });
+    process.on("SIGTERM", () => { void stop().finally(() => process.exit(0)); });
+    process.on("exit", () => { void stop(); });
+  }
 }
 
 if (IS_ENTRY) {
