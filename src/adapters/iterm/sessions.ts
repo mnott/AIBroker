@@ -16,6 +16,7 @@ import {
   isItermSessionAlive,
   typeIntoSession,
   sendKeystrokeToSession,
+  watchDevChannelsDialog,
   stripItermPrefix,
   withSessionJxa,
   snapshotAllSessions,
@@ -27,6 +28,7 @@ import {
   snapshotAllSessions as snapshotAllTransports,
 } from "../../transport/sync-facade.js";
 import { itermInPlay } from "../../transport/policy.js";
+import { withChannelFlag, CHANNEL_FLAG } from "../../core/claude-launch.js";
 import { normaliseLabel } from "../../core/session-match.js";
 import { log } from "../../core/log.js";
 import {
@@ -408,7 +410,10 @@ function rejectIfBusy(result: string | null, label: string): string | null {
 
 export async function createClaudeSession(command = "claude"): Promise<string | null> {
   try {
-    return rejectIfBusy((await _internal.runItermJxa(openSessionScript(command))) ?? null, "createClaudeSession");
+    const line = withChannelFlag(command);
+    const id = rejectIfBusy((await _internal.runItermJxa(openSessionScript(line))) ?? null, "createClaudeSession");
+    if (id && line.includes(CHANNEL_FLAG)) watchDevChannelsDialog(id);
+    return id;
   } catch (err) {
     log("Failed to create session:", String(err));
     return null;

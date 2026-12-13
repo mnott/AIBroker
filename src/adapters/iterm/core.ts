@@ -10,6 +10,7 @@ import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { log } from "../../core/log.js";
 import { parseAttachUuid, parseSessionIdArg } from "../../core/claude-attach.js";
 import { transcriptCwd } from "../../core/claude-transcript-cwd.js";
+import { acceptDevChannelsDialog } from "../../core/claude-launch.js";
 import { timeCall } from "../../core/call-timing.js";
 import { itermInPlay } from "../../transport/policy.js";
 
@@ -934,4 +935,18 @@ export async function clearAllPaiNames(): Promise<number> {
   // Allow 10s since this iterates all sessions with variable writes
   const result = await runItermJxa(script, 10_000);
   return result ? parseInt(result, 10) || 0 : 0;
+}
+
+/**
+ * Fire-and-forget: confirm Claude's development-channels dialog in an iTerm
+ * session, if the command that started it carried the channel flag. Never throws.
+ */
+export function watchDevChannelsDialog(sessionId: string, opts?: { timeoutMs?: number }): void {
+  void acceptDevChannelsDialog(
+    {
+      read: () => _internal.runItermJxa(withSessionJxa(sessionId, "          return aSession.text();")),
+      enter: () => sendKeystrokeToSession(sessionId, 13),
+    },
+    opts,
+  ).catch(() => false);
 }

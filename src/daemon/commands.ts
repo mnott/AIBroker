@@ -60,6 +60,7 @@ import {
   snapshotAllSessions,
 } from "../transport/sync-facade.js";
 import { log } from "../core/log.js";
+import { withChannelFlag } from "../core/claude-launch.js";
 import { setPersistentSessionName } from "../core/persistence.js";
 import { statusCache } from "../core/status-cache.js";
 import { router } from "../core/router.js";
@@ -326,7 +327,7 @@ export function createHubCommandHandler(): (
     const command = `claude --dangerously-skip-permissions`;
     // Quoted: this reaches a shell, and a path with a space in it is ordinary.
     const quoted = `'${targetPath.replace(/'/g, "'\\''")}'`;
-    const newId = await createClaudeSession(`cd ${quoted} && ${command}`);
+    const newId = await createClaudeSession(withChannelFlag(`cd ${quoted} && ${command}`));
     return newId;
   }
 

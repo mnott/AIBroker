@@ -42,6 +42,8 @@ export interface ManagedSession {
   command?: string | null;
 }
 
+import { withChannelArgs } from "../core/claude-launch.js";
+
 export interface LaunchOptions {
   dir: string;
   /** Window/tab name and pane title; also what the session is addressed by. */
@@ -62,8 +64,8 @@ export interface LaunchResult {
 
 /** Arguments after the `claude` binary. Pure, so every transport starts a session the same way. */
 export function claudeArgs(opts: LaunchOptions): string[] {
-  if (!opts.resume) return [];
-  return ["--name", opts.name, "--dangerously-skip-permissions", `/Name ${opts.name}`];
+  if (!opts.resume) return withChannelArgs([]);
+  return withChannelArgs(["--name", opts.name, "--dangerously-skip-permissions", `/Name ${opts.name}`]);
 }
 
 export interface SendOptions {

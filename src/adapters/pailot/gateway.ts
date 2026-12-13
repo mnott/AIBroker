@@ -44,8 +44,9 @@ import {
   liveSessionFor,
 } from "../../core/state.js";
 import { setItermSessionVar, setItermTabName, setItermBadge, autoTabName, createClaudeSession, killSession } from "../iterm/sessions.js";
+import { withChannelFlag } from "../../core/claude-launch.js";
 import { listPaiProjects, launchPaiProject } from "../../daemon/pai-projects.js";
-import { runItermJxa, withSessionJxa, sendKeystrokeToSession, sendEscapeSequenceToSession, invalidateSnapshotCache, isClaudeRunningInSession } from "../iterm/core.js";
+import { runItermJxa, withSessionJxa, sendKeystrokeToSession, sendEscapeSequenceToSession, invalidateSnapshotCache, isClaudeRunningInSession, watchDevChannelsDialog } from "../iterm/core.js";
 import { pasteTextIntoSession, snapshotAllSessions, typeIntoSession } from "../../transport/sync-facade.js";
 import { hybridManager } from "../../core/hybrid.js";
 import {
@@ -857,7 +858,7 @@ function claudeLaunchCommand(cwd: string, name: string): string {
   // PAILot sends the home directory as the literal "~"; single-quoting it
   // stops the shell from expanding it, so expand before quoting (core/launch-dir).
   const dir = resolveLaunchDir(cwd);
-  return `cd ${sq(dir)} && claude --name ${sq(name)} --dangerously-skip-permissions ${prompt}`;
+  return withChannelFlag(`cd ${sq(dir)} && claude --name ${sq(name)} --dangerously-skip-permissions ${prompt}`);
 }
 
 async function handleCreateCommand(ws: WebSocket, args: Record<string, unknown> = {}): Promise<void> {
@@ -2061,6 +2062,7 @@ export async function handleMqttCommand(command: string, args: Record<string, un
       }
       setTimeout(() => { void whenAtShellPrompt(rid, async () => {
         await typeIntoSession(rid, claudeLaunchCommand(rdir, rname));
+        watchDevChannelsDialog(rid);
         await setItermSessionVar(rid, rname);
         setItermTabName(rid, rname);
         await setItermBadge(rid, rname);
