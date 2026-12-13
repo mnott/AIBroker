@@ -883,8 +883,9 @@ async function attemptMessageDelivery(route: InboundRoute, body: string): Promis
   if (deliveryFor("inbound", hasActiveWaiter(mailboxKeys(target.id, claudeSessionOfId(target.id)))) === "mailboxOnly") {
     return { ok: true, detail: `queued in ${target.name}'s mailbox (nothing typed)` };
   }
-  const { typeWhenInputEmpty } = await import("./pointer-guard.js");
-  const guarded = await typeWhenInputEmpty(target.id, inboundPointer(route.name));
+  const { deliverWake } = await import("./deliver.js");
+  const guarded = await deliverWake(target.id, inboundPointer(route.name));
+  if (guarded.via === "channel") return { ok: true, detail: `delivered to ${target.name} via channel` };
   const ack = guarded.typed ? guarded.ack : guarded.reason;
   return {
     ok: true,
