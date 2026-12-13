@@ -37,7 +37,8 @@ import { realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { WatcherClient } from "../ipc/client.js";
 
-const DAEMON_SOCKET = "/tmp/aibroker.sock";
+// AIBROKER_SOCKET is a test seam (isolated daemon); production never sets it.
+const DAEMON_SOCKET = process.env.AIBROKER_SOCKET ?? "/tmp/aibroker.sock";
 
 // Is this file the program, or is it imported (as the tests do, to reach the
 // tool handlers directly)? A stdio transport and an AIBP registration belong
