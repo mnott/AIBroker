@@ -31,13 +31,13 @@ import { broadcastStatus, broadcastVoice, broadcastImage, broadcastText, handleM
 import { mqttRequestDebugState } from "../adapters/pailot/mqtt-broker.js";
 import { WatcherClient, UNKNOWN_SESSION_ID } from "../ipc/client.js";
 import { saveVoiceConfig, setSessionProject, setPersistentSessionName, getPersistentSessionName, getAllPersistentSessionNames, removePersistentSessionName, lookupPersistentName } from "../core/persistence.js";
-import { voiceConfig, setVoiceConfig, activeItermSessionId, lastRoutedSessionId, getAibpBridge, depositToSessionMailbox, drainSessionMailbox, markMailboxShown, peekSessionMailbox, setAttachAlias, hasAttachAlias, mailboxKeys, rememberIdSession, claudeSessionOfId, registerMailboxWaiter, hasActiveWaiter, activeWaiters } from "../core/state.js";
+import { voiceConfig, setVoiceConfig, activeItermSessionId, lastRoutedSessionId, getAibpBridge, depositToSessionMailbox, drainSessionMailbox, markMailboxShown, peekSessionMailbox, setAttachAlias, hasAttachAlias, mailboxKeys, rememberIdSession, claudeSessionOfId, registerMailboxWaiter, hasActiveWaiter, activeWaiters, registerChannelSubscriber, hasLiveChannel, dropChannelSubscriber } from "../core/state.js";
 import { splitIntoChunks } from "../adapters/kokoro/media.js";
 import { stripMarkdown } from "../core/markdown.js";
 import { listPaiProjects, findPaiProject, launchPaiProject } from "./pai-projects.js";
 import { readSessionContent, readAllSessionContent } from "./session-content.js";
 import { paneOpen } from "../adapters/iterm/pane-open.js";
-import { typeWhenInputEmpty } from "./pointer-guard.js";
+import { deliverWake } from "./deliver.js";
 import { deliveryFor } from "./ingress.js";
 import { isGroupJid, decideTranscribe, subscribeGroup, unsubscribeGroup, listSubscriptions, routeInbound, deliverExternalToOwner, type InboundWhatsApp } from "./whatsapp-external.js";
 import { statusCache, hashContent } from "../core/status-cache.js";
@@ -1694,9 +1694,21 @@ export function registerCoreHandlers(
     // held line (or an unreadable pane) types nothing; the deposit above
     // already made the message recoverable and a retry types the pointer once
     // the line clears.
-    const guarded = await typeWhenInputEmpty(itermSessionId, prefixedMessage, {
+    const guarded = await deliverWake(itermSessionId, prefixedMessage, {
       multi: shouldDeposit ? (n) => (noReply ? beatPointer(`${n} messages`) : mailboxPointer(senderLabel, `${n} messages`)) : undefined,
     });
+    if (guarded.via === "channel") {
+      // The session's MCP server reads the mailbox and emits a channel event.
+      const eventId = audit({
+        action: "send", actor: `session:${senderLabel}`, target: resolvedName ?? target,
+        outcome: "delivered", body: message, reason: "via channel", meta: { noReply },
+      });
+      noteInbound(resolvedName ?? target, eventId);
+      return {
+        ok: true,
+        result: { sent: true, delivered: true, queued: true, via: "channel", sessionId: itermSessionId, name: resolvedName },
+      };
+    }
     const ack = guarded.typed ? guarded.ack : "held";
 
     if (ack === "ok") {
@@ -1915,6 +1927,28 @@ export function registerCoreHandlers(
     const keys = await mailboxKeysFor(req, itermSessionId);
     if ((req.params as { waiter?: boolean }).waiter) registerMailboxWaiter(keys);
     return { ok: true, result: { messages: peekSessionMailbox(keys), sessionId: itermSessionId } };
+  });
+
+  /** Channel client poll: registers the subscriber, returns unshown messages (ack with session_mailbox_ack). */
+  server.on("channel_poll", async (req) => {
+    const itermSessionId = mailboxSessionId(req);
+    if (!hasMailboxIdentity(req)) {
+      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session" };
+    }
+    const keys = await mailboxKeysFor(req, itermSessionId);
+    registerChannelSubscriber(keys);
+    return { ok: true, result: { messages: peekSessionMailbox(keys), sessionId: itermSessionId } };
+  });
+
+  server.on("channel_live", async (req) => {
+    if (!hasMailboxIdentity(req)) return { ok: true, result: { live: false } };
+    return { ok: true, result: { live: hasLiveChannel(await mailboxKeysFor(req, mailboxSessionId(req))) } };
+  });
+
+  server.on("channel_unsubscribe", async (req) => {
+    if (!hasMailboxIdentity(req)) return { ok: true, result: { dropped: false } };
+    dropChannelSubscriber(await mailboxKeysFor(req, mailboxSessionId(req)));
+    return { ok: true, result: { dropped: true } };
   });
 
   /** Sessions with an active `aibroker mailbox wait`. */
