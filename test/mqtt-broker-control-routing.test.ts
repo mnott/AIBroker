@@ -349,11 +349,11 @@ test("flow page: non-GET methods are 405", async () => {
 });
 
 // --- broker backend selection + nats pure helpers ---
-import { writeFileSync, mkdtempSync } from "node:fs";
+import { writeFileSync, mkdtempSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadPailotBroker } from "../src/adapters/pailot/mqtt-broker.js";
-import { renderNatsConf, renderNatsPlist } from "../src/adapters/pailot/nats-setup.js";
+import { renderNatsConf, renderNatsPlist, writeNatsSetup, confMqttUnauthenticated, natsHome } from "../src/adapters/pailot/nats-setup.js";
 import { subjectToTopic, mqttClientIdsFromConnz } from "../src/adapters/pailot/mqtt-backend-nats.js";
 
 test("loadPailotBroker: nats only on an explicit pailot.broker=nats", () => {
@@ -386,10 +386,57 @@ test("renderNatsConf: same cert/key, user pailot, loopback-only client+monitor, 
   const noTok = renderNatsConf(base);
   assert.doesNotMatch(noTok, /authorization|password|user:/);
   assert.doesNotMatch(noTok, /^\s*host:/m);
+  assert.doesNotMatch(noTok, /contains the MQTT token/, "header claims a token only when one is written");
+  assert.match(noTok, /keep mode 0600/);
+  assert.match(withTok, /contains the MQTT token/);
   const plist = renderNatsPlist({ natsServer: "/x/nats-server", confPath: "/x/nats.conf", logDir: "/x/logs" });
   assert.match(plist, /com\.aibroker\.nats/);
   assert.match(plist, /<string>-c<\/string>/);
   assert.match(plist, /nats\.err\.log/);
+});
+
+test("nats setup: no MQTT_TOKEN => refusal, nothing written; token => authorization block", () => {
+  const saved: Record<string, string | undefined> = {
+    MQTT_TOKEN: process.env.MQTT_TOKEN,
+    MQTT_PORT: process.env.MQTT_PORT,
+    PAILOT_PORT: process.env.PAILOT_PORT,
+  };
+  delete process.env.MQTT_TOKEN;
+  delete process.env.MQTT_PORT;
+  delete process.env.PAILOT_PORT;
+  try {
+    // The token must not be findable in ~/.aibroker/env either.
+    assert.throws(
+      () => writeNatsSetup("/opt/homebrew/bin/nats-server"),
+      /MQTT_TOKEN is not set; NATS would accept anyone on port 8765\. Set MQTT_TOKEN \(the PAILot app needs the same token\) and run again\./,
+    );
+    assert.equal(existsSync(join(natsHome(), "nats.conf")), false, "no conf without a token");
+
+    process.env.MQTT_TOKEN = 'to"k,en';
+    process.env.MQTT_PORT = "8766";
+    const { conf } = writeNatsSetup("/opt/homebrew/bin/nats-server");
+    const text = readFileSync(conf, "utf-8");
+    assert.match(text, /authorization \{/);
+    assert.match(text, /user: pailot/);
+    assert.match(text, /password: "to\\"k,en"/, "password is JSON-quoted");
+    assert.match(text, /port: 8766/);
+    assert.match(text, /contains the MQTT token/);
+    assert.equal(confMqttUnauthenticated(text), false);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test("start guard: conf with an open mqtt block is unauthenticated, an authorized one is not", () => {
+  const open = renderNatsConf({ serverName: "h", clientPort: 4222, monitorPort: 8222, mqttPort: 8765, tlsCert: "/c.pem", tlsKey: "/k.pem", storeDir: "/s/js" });
+  const authed = renderNatsConf({ serverName: "h", clientPort: 4222, monitorPort: 8222, mqttPort: 8765, token: "t", tlsCert: "/c.pem", tlsKey: "/k.pem", storeDir: "/s/js" });
+  assert.equal(confMqttUnauthenticated(open), true);
+  assert.equal(confMqttUnauthenticated(authed), false);
+  assert.equal(confMqttUnauthenticated("server_name: x\n"), false, "no mqtt block at all");
+  assert.equal(confMqttUnauthenticated("# mqtt { open in a comment only\nserver_name: x\n"), false);
 });
 
 test("nats helpers: subject->topic and connz mqtt client ids", () => {
