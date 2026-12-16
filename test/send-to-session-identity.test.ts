@@ -838,6 +838,8 @@ test("send_to_session to a channel-live target types nothing and reports via cha
   const { appendFileSync, mkdirSync, writeFileSync } = await import("node:fs");
   setPersistentSessionName("session-live-1", "AIBroker");
   invalidateSnapshotCache();
+  await dropFacadeMemo();
+  (await import("../src/transport/sync-facade.js")).invalidateReadyCache(); // no stale verdict from an earlier test
   // A transcript the channel event can land in: findTranscript scans
   // $HOME/.claude/projects (HOME is this test's scratch dir).
   const claudeId = "11111111-2222-3333-4444-555555555555";
@@ -894,6 +896,8 @@ test("send_to_session to a channel-live target that never confirms falls back to
   const { registerChannelSubscriber: reg, peekSessionMailbox, drainSessionMailbox } = await import("../src/core/state.js");
   setPersistentSessionName("session-live-2", "AIBroker2");
   invalidateSnapshotCache();
+  await dropFacadeMemo();
+  (await import("../src/transport/sync-facade.js")).invalidateReadyCache(); // no stale verdict from an earlier test
   drainSessionMailbox("session-live-2");
   const original = _internal.runItermJxa;
   const rule = "─".repeat(40);
