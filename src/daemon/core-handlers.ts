@@ -177,8 +177,6 @@ export function mailboxPointer(senderLabel: string, preview: string): string {
 
 const PREVIEW_MAX = 100;
 
-/** The dedicated silent PAILot chat every activity event is mirrored into. */
-export const ACTIVITY_SESSION_ID = "activity";
 
 /**
  * The short, single-line summary typed in the pointer — never the full body
@@ -2079,14 +2077,13 @@ export function registerCoreHandlers(
   });
 
   /**
-   * activity — record one phase of a noticeable action and mirror it into the
-   * silent PAILot "Activity" chat.
+   * activity — record one phase of a noticeable action.
    *
    * Hooks report clickr clicks, osascript UI steps, vmac execs, ... here. The
    * JSONL file (~/.aibroker/activity.jsonl) is the source of truth that
    * `aibroker activity` reads; the PAILot side is a live view only: the
-   * per-session MQTT activity topic (QoS 0, no catch-up, no APNs) plus a
-   * silent, direct broadcastText into the dedicated chat.
+   * per-session MQTT activity topic (QoS 0, no catch-up, no APNs). It is never
+   * mirrored into a chat: the app shows an in-app banner per chat message.
    */
   server.on("activity", async (req) => {
     const { phase, session, sessionId, tool, text, ts, result } = req.params as {
@@ -2118,10 +2115,6 @@ export function registerCoreHandlers(
 
     // Live view — failures here never fail the call; the file already has it.
     let forwarded = false;
-    const glyph = phase === "next" ? "▸" : phase === "done" ? "✓" : "✗";
-    const line = phase === "done"
-      ? `${glyph} [${sessionLabel}] ${text}${event.result ? ` — ${event.result}` : ""}`
-      : `${glyph} [${sessionLabel}] ${text}`;
     try {
       mqttPublishActivity(sessionLabel, {
         kind: "activity",
@@ -2133,7 +2126,6 @@ export function registerCoreHandlers(
         ts: event.ts,
         ...(event.result ? { result: event.result } : {}),
       });
-      await broadcastText(line, ACTIVITY_SESSION_ID, true, { silent: true });
       forwarded = true;
     } catch (e) {
       log(`[activity] forward to PAILot failed: ${e instanceof Error ? e.message : String(e)}`);
