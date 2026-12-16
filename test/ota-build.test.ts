@@ -5,7 +5,7 @@ import { otaCurlArgs } from "../src/mcp/ota-args.js";
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { splitVersion, resolveOtaInput, deriveBuild } from "../src/ota/publish.js";
+import { splitVersion, resolveOtaInput, deriveBuild, publishOta, ensureHubOta, type ExecFn, type ExecResult } from "../src/ota/publish.js";
 
 const base = { slug: "a", name: "A", bundleId: "b.c", version: "1.0", platform: "ios", filePath: "/nonexistent.ipa" };
 
@@ -44,4 +44,116 @@ test("deriveBuild finds aapt in ANDROID_HOME build-tools when not on PATH", () =
   const apk = join(sdk, "a.apk");
   writeFileSync(apk, "x");
   assert.equal(deriveBuild(apk, "android", { ...process.env, ANDROID_HOME: sdk }), "40");
+});
+
+// ── On-demand hub start + tailnet install URL ──
+
+const ok = (stdout = ""): ExecResult => ({ status: 0, stdout, stderr: "" });
+const bad = (stderr = "boom"): ExecResult => ({ status: 1, stdout: "", stderr });
+
+/**
+ * Stub exec: hub down until `docker start` flips it up; tailscale serve
+ * answers with the given JSON (or fails).
+ */
+function stubExec(opts: { containerExists?: boolean; serveJson?: string; startFails?: boolean } = {}): {
+  exec: ExecFn; calls: string[][];
+} {
+  const calls: string[][] = [];
+  let up = false;
+  const exec: ExecFn = (cmd, args) => {
+    calls.push([cmd, ...args]);
+    const key = [cmd, ...args].join(" ");
+    if (key === "docker info") return ok();
+    if (key === "docker inspect aibroker-ota") return opts.containerExists === false ? bad("no such container") : ok();
+    if (key === "docker start aibroker-ota") {
+      if (opts.startFails) return bad("permission denied");
+      up = true;
+      return ok();
+    }
+    if (cmd === "curl" && args.includes("http://127.0.0.1:8767/healthz")) return up ? ok("{}") : bad("connection refused");
+    if (cmd === "curl") return ok(JSON.stringify({ ok: true, installUrl: "http://127.0.0.1:8767/install/a/" }));
+    if (key === "tailscale serve status --json") {
+      return opts.serveJson === undefined ? bad("not running") : ok(opts.serveJson);
+    }
+    return bad(`unexpected ${key}`);
+  };
+  return { exec, calls };
+}
+
+const serveJson = JSON.stringify({
+  Proxy: {
+    Status: { DNSName: "host.tailnet-1234.ts.net." },
+    HTTPS: { "8443": { Paths: [{ LocalPath: "/install/" }, { LocalPath: "/api/" }] } },
+  },
+});
+
+test("hub down + container present: docker start invoked, then publish", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ota-pub-"));
+  const ipa = join(dir, "a.ipa");
+  writeFileSync(ipa, "x");
+  const { exec, calls } = stubExec();
+  const r = publishOta({ ...base, filePath: ipa, version: "1.0 (3)" }, 8767, {
+    exec, waitForHealthy: () => true,
+  });
+  assert.ok(calls.some((c) => c.join(" ") === "docker start aibroker-ota"));
+  assert.ok(calls.some((c) => c[0] === "curl" && c.includes("-X") && c.includes("POST")));
+  assert.ok(r.installUrl?.startsWith("http://127.0.0.1:8767/install/a/"));
+});
+
+test("hub down, no container: ota up fallback runs, no docker start", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ota-pub-"));
+  const ipa = join(dir, "a.ipa");
+  writeFileSync(ipa, "x");
+  const { exec, calls } = stubExec({ containerExists: false });
+  let upCalled = 0;
+  publishOta({ ...base, filePath: ipa }, 8767, {
+    exec, otaUp: () => { upCalled++; }, waitForHealthy: () => true,
+  });
+  assert.equal(upCalled, 1);
+  assert.ok(!calls.some((c) => c.join(" ") === "docker start aibroker-ota"));
+});
+
+test("docker not running: one clear error, no start attempted", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ota-pub-"));
+  const ipa = join(dir, "a.ipa");
+  writeFileSync(ipa, "x");
+  const exec: ExecFn = (cmd, args) => {
+    const key = [cmd, ...args].join(" ");
+    if (cmd === "curl") return key.includes("healthz") ? bad("refused") : ok("{}");
+    if (key === "docker info") return bad("Cannot connect to the Docker daemon");
+    return bad(`unexpected ${key}`);
+  };
+  assert.throws(
+    () => publishOta({ ...base, filePath: ipa }, 8767, { exec }),
+    /Docker is not running/,
+  );
+});
+
+test("docker start fails: error names the cause", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ota-pub-"));
+  const ipa = join(dir, "a.ipa");
+  writeFileSync(ipa, "x");
+  const { exec } = stubExec({ startFails: true });
+  assert.throws(
+    () => ensureHubOta({ exec }),
+    /docker start aibroker-ota.*permission denied/,
+  );
+});
+
+test("serve route present: tailnet install URL returned", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ota-pub-"));
+  const ipa = join(dir, "a.ipa");
+  writeFileSync(ipa, "x");
+  const { exec } = stubExec({ serveJson });
+  const r = publishOta({ ...base, filePath: ipa }, 8767, { exec, waitForHealthy: () => true });
+  assert.equal(r.installUrl, "https://host.tailnet-1234.ts.net:8443/install/a/");
+});
+
+test("no serve route: local URL with a note", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ota-pub-"));
+  const ipa = join(dir, "a.ipa");
+  writeFileSync(ipa, "x");
+  const { exec } = stubExec({ serveJson: JSON.stringify({ Proxy: { Status: { DNSName: "h.ts.net." }, HTTPS: {} } }) });
+  const r = publishOta({ ...base, filePath: ipa }, 8767, { exec, waitForHealthy: () => true });
+  assert.equal(r.installUrl, "http://127.0.0.1:8767/install/a/ (local only — tailscale serve not configured)");
 });
