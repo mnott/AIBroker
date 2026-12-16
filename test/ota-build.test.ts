@@ -80,11 +80,22 @@ function stubExec(opts: { containerExists?: boolean; serveJson?: string; startFa
   return { exec, calls };
 }
 
+// Real `tailscale serve status --json` shape (sampled from a live host):
+// Web keys are "<host>:<port>", Handlers map path -> proxy target.
 const serveJson = JSON.stringify({
-  Proxy: {
-    Status: { DNSName: "host.tailnet-1234.ts.net." },
-    HTTPS: { "8443": { Paths: [{ LocalPath: "/install/" }, { LocalPath: "/api/" }] } },
+  TCP: { "443": { HTTPS: true }, "8443": { HTTPS: true } },
+  Web: {
+    "host.tailnet-1234.ts.net:443": {
+      Handlers: { "/todoist": { Proxy: "http://127.0.0.1:8766/todoist" } },
+    },
+    "host.tailnet-1234.ts.net:8443": {
+      Handlers: {
+        "/api/": { Proxy: "http://127.0.0.1:8767/api/" },
+        "/install/": { Proxy: "http://127.0.0.1:8767/install/" },
+      },
+    },
   },
+  AllowFunnel: { "host.tailnet-1234.ts.net:443": true },
 });
 
 test("hub down + container present: docker start invoked, then publish", () => {
@@ -100,16 +111,15 @@ test("hub down + container present: docker start invoked, then publish", () => {
   assert.ok(r.installUrl?.startsWith("http://127.0.0.1:8767/install/a/"));
 });
 
-test("hub down, no container: ota up fallback runs, no docker start", () => {
+test("hub down, container missing: clear error, no docker start", () => {
   const dir = mkdtempSync(join(tmpdir(), "ota-pub-"));
   const ipa = join(dir, "a.ipa");
   writeFileSync(ipa, "x");
   const { exec, calls } = stubExec({ containerExists: false });
-  let upCalled = 0;
-  publishOta({ ...base, filePath: ipa }, 8767, {
-    exec, otaUp: () => { upCalled++; }, waitForHealthy: () => true,
-  });
-  assert.equal(upCalled, 1);
+  assert.throws(
+    () => publishOta({ ...base, filePath: ipa }, 8767, { exec }),
+    /OTA hub container missing: run `aibroker ota up` once/,
+  );
   assert.ok(!calls.some((c) => c.join(" ") === "docker start aibroker-ota"));
 });
 
@@ -153,7 +163,13 @@ test("no serve route: local URL with a note", () => {
   const dir = mkdtempSync(join(tmpdir(), "ota-pub-"));
   const ipa = join(dir, "a.ipa");
   writeFileSync(ipa, "x");
-  const { exec } = stubExec({ serveJson: JSON.stringify({ Proxy: { Status: { DNSName: "h.ts.net." }, HTTPS: {} } }) });
+  // 8443 served, but only /api/ — no /install/ route.
+  const { exec } = stubExec({
+    serveJson: JSON.stringify({
+      TCP: { "8443": { HTTPS: true } },
+      Web: { "h.ts.net:8443": { Handlers: { "/api/": { Proxy: "http://127.0.0.1:8767/api/" } } } },
+    }),
+  });
   const r = publishOta({ ...base, filePath: ipa }, 8767, { exec, waitForHealthy: () => true });
   assert.equal(r.installUrl, "http://127.0.0.1:8767/install/a/ (local only — tailscale serve not configured)");
 });

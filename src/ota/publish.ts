@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { otaCurlArgs } from "../mcp/ota-args.js";
-import { OTA_PORT, runOta } from "../daemon/ota.js";
+import { OTA_PORT } from "../daemon/ota.js";
 
 export interface OtaPublishInput {
   slug: string;
@@ -100,16 +100,13 @@ export function resolveOtaInput(f: OtaPublishInput): OtaPublishInput {
  * The hub is on-demand (compose.yml keeps `restart: "no"` on purpose), so a
  * publish can arrive while the container is stopped. These hooks make the
  * start-on-demand path testable without Docker: `exec` stubs every external
- * command, `otaUp` replaces the `aibroker ota up` fallback, `waitForHealthy`
- * replaces the 30 s poll.
+ * command, `waitForHealthy` replaces the 30 s poll.
  */
 export interface ExecResult { status: number | null; stdout: string; stderr: string }
 export type ExecFn = (cmd: string, args: string[]) => ExecResult;
 
 export interface PublishDeps {
   exec?: ExecFn;
-  /** Bring the hub up when the container does not exist. Defaults to `aibroker ota up`. */
-  otaUp?: () => void;
   /** Poll probe() until it returns true or timeoutMs elapses. Defaults to a 500 ms poll. */
   waitForHealthy?: (probe: () => boolean, timeoutMs: number) => boolean;
 }
@@ -158,8 +155,10 @@ export function ensureHubOta(deps: PublishDeps = {}): void {
       throw new Error(`OTA hub is down and \`docker start ${OTA_CONTAINER}\` failed: ${(r.stderr || r.stdout || `exit ${r.status}`).trim().split("\n")[0]}`);
     }
   } else {
-    // Container was never created (or was removed): the full setup path.
-    (deps.otaUp ?? (() => { void runOta(["up"]).catch(() => undefined); }))();
+    // Container was never created (or was removed). Deliberately NOT running
+    // `aibroker ota up` here: its composeExec calls process.exit on failure,
+    // which would kill the daemon/MCP process this runs inside.
+    throw new Error("OTA hub container missing: run `aibroker ota up` once");
   }
 
   const wait = deps.waitForHealthy ?? defaultWaitForHealthy;
@@ -177,13 +176,21 @@ export function tailnetInstallUrl(slug: string, exec: ExecFn): string | undefine
   const r = exec("tailscale", ["serve", "status", "--json"]);
   if (r.status !== 0 || !r.stdout) return undefined;
   try {
+    // Real shape of `tailscale serve status --json`:
+    // {"TCP":{"8443":{"HTTPS":true}},
+    //  "Web":{"<host>:8443":{"Handlers":{"/install/":{"Proxy":"http://127.0.0.1:8767/install/"}}}}}
     const j = JSON.parse(r.stdout);
-    const dns: unknown = j?.Proxy?.Status?.DNSName;
-    const https = j?.Proxy?.HTTPS?.["8443"];
-    if (typeof dns !== "string" || !dns || !https) return undefined;
-    const paths: Array<{ LocalPath?: string }> = Array.isArray(https.Paths) ? https.Paths : [];
-    if (!paths.some((p) => p?.LocalPath === "/install/")) return undefined;
-    return `https://${dns.replace(/\.$/, "")}:8443/install/${slug}/`;
+    const web = j?.Web;
+    if (typeof web !== "object" || web === null) return undefined;
+    for (const [key, entry] of Object.entries(web as Record<string, unknown>)) {
+      if (!key.endsWith(":8443")) continue;
+      const handlers = (entry as { Handlers?: unknown })?.Handlers;
+      if (typeof handlers !== "object" || handlers === null) continue;
+      if (!("/install/" in (handlers as object))) continue;
+      const host = key.slice(0, -":8443".length);
+      return `https://${host}:8443/install/${slug}/`;
+    }
+    return undefined;
   } catch { return undefined; }
 }
 
