@@ -59,6 +59,7 @@ function printCommandList(): void {
   console.log("  dispatch <project> Deliver a work order to a project's session (--stdin --json)");
   console.log("  ask <project>      Ask a session a question and wait for its reply (--stdin --json)");
   console.log("  audit              What one session did to another (--session|--trace|--bodies)");
+  console.log("  activity           Every noticeable action feed (--session|--last|--json)");
   console.log("  todoist <sub>      Todoist inbound channel: auth|status|pause|resume|ingress");
   console.log("  inbound <sub>      Webhook receivers: list|add|remove|fields (add <name> <session> [--mode message|task] [--fields a,b] [--note ...])");
   console.log("  outbound <sub>     Webhook targets: list|add|remove (add <name> <https-url> [--header H] [--secret S] [--note ...])");
@@ -140,6 +141,7 @@ if (helpRequested && command !== undefined && command !== "help" && command !== 
     dispatch: ["Usage: aibroker dispatch <project> [--stdin --json]", "", "Deliver a work order to a project's session."],
     ask: ["Usage: aibroker ask <project> [--stdin --json]", "", "Ask a session a question and wait for its reply."],
     audit: ["Usage: aibroker audit [--session|--trace|--bodies]", "", "What one session did to another."],
+    activity: ["Usage: aibroker activity [--session NAME] [--last N] [--json]", "", "Every noticeable action, one line each. Default last 40."],
     todoist: ["Usage: aibroker todoist <auth|status|pause|resume|ingress>", "", "Todoist inbound channel."],
     agentish: ["Usage: aibroker agentish <spec|check|measure>", "", "AG2 wire format."],
   };
@@ -279,6 +281,12 @@ switch (command) {
   case "audit": {
     const { runAudit } = await import("./audit-cli.js");
     await runAudit(rest);
+    break;
+  }
+
+  case "activity": {
+    const { runActivity } = await import("./activity-cli.js");
+    await runActivity(rest);
     break;
   }
 
@@ -601,6 +609,6 @@ switch (command) {
 
   default:
     console.error(`Unknown command: ${command}`);
-    console.error("Usage: aibroker [start|status|stop|restart|launch|send|broadcast|ping|setup|doctor|uninstall|create-adapter|ota|sessions|dispatch|ask|audit|inbound|issue|agentish|help]");
+    console.error("Usage: aibroker [start|status|stop|restart|launch|send|broadcast|ping|setup|doctor|uninstall|create-adapter|ota|sessions|dispatch|ask|audit|activity|inbound|issue|agentish|help]");
     process.exit(1);
 }
