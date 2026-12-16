@@ -70,3 +70,4 @@ Tests are governed: a test file stays only with evidence. (a) a real product bug
 | test/mime.test.ts | a | pailot_send_file sent .md as OCTET-STREAM (live 2026-11-29): MIME_MAP lacked .md/.markdown/.yaml/.yml/.log/.html; pins lookupMime for text/document types |
 | test/pane-open.test.ts | a | pane_open verb: fake osascript runner covers split args, tab, uuid strip, error surfacing, validation |
 | test/mcp-channel.test.ts | a | unit tests for mcp channel push module (pure functions, fake deps) |
+| test/activity.test.ts | a | activity feed append/route/no-push: rotation+filter, activity IPC appends and forwards silent/direct to PAILot, silent broadcastText skips APNs |

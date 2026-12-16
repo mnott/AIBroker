@@ -28,7 +28,7 @@ import { registerToken as apnsRegisterToken, getTokens as apnsGetTokens } from "
 import { createBrokerMessage } from "../types/broker.js";
 import type { BrokerMessage } from "../types/broker.js";
 import { broadcastStatus, broadcastVoice, broadcastImage, broadcastText, handleMqttCommand } from "../adapters/pailot/gateway.js";
-import { mqttRequestDebugState } from "../adapters/pailot/mqtt-broker.js";
+import { mqttRequestDebugState, mqttPublishActivity } from "../adapters/pailot/mqtt-broker.js";
 import { WatcherClient, UNKNOWN_SESSION_ID } from "../ipc/client.js";
 import { saveVoiceConfig, setSessionProject, setPersistentSessionName, getPersistentSessionName, getAllPersistentSessionNames, removePersistentSessionName, lookupPersistentName } from "../core/persistence.js";
 import { voiceConfig, setVoiceConfig, activeItermSessionId, lastRoutedSessionId, getAibpBridge, depositToSessionMailbox, drainSessionMailbox, markMailboxShown, peekSessionMailbox, setAttachAlias, hasAttachAlias, mailboxKeys, rememberIdSession, claudeSessionOfId, registerMailboxWaiter, hasActiveWaiter, activeWaiters, registerChannelSubscriber, hasLiveChannel, dropChannelSubscriber, isChannelProven } from "../core/state.js";
@@ -49,6 +49,7 @@ import { resolveSelfSessionId, readPaiSessionMap, paneSuffix } from "./pai-sessi
 import { readClaudeRegistry, isNativePeer } from "../core/native-peers.js";
 import { matchSession, matchAllSessions, resolveCallerSession, cwdMatches, displayName, labelOf, selfSendError } from "../core/session-match.js";
 import { audit, noteInbound } from "./audit.js";
+import { appendActivity, type ActivityPhase } from "./activity.js";
 import type { IpcRequest } from "../types/ipc.js";
 import { claimItermSessionName, applyItermVisuals } from "./session-naming.js";
 import { setItermSessionVar, setItermTabName, setItermBadge, revealItermSession } from "../adapters/iterm/sessions.js";
@@ -175,6 +176,9 @@ export function mailboxPointer(senderLabel: string, preview: string): string {
 }
 
 const PREVIEW_MAX = 100;
+
+/** The dedicated silent PAILot chat every activity event is mirrored into. */
+export const ACTIVITY_SESSION_ID = "activity";
 
 /**
  * The short, single-line summary typed in the pointer — never the full body
@@ -2072,6 +2076,69 @@ export function registerCoreHandlers(
     } catch (e) {
       return { ok: false, error: `pailot_send failed: ${e instanceof Error ? e.message : String(e)}` };
     }
+  });
+
+  /**
+   * activity — record one phase of a noticeable action and mirror it into the
+   * silent PAILot "Activity" chat.
+   *
+   * Hooks report clickr clicks, osascript UI steps, vmac execs, ... here. The
+   * JSONL file (~/.aibroker/activity.jsonl) is the source of truth that
+   * `aibroker activity` reads; the PAILot side is a live view only: the
+   * per-session MQTT activity topic (QoS 0, no catch-up, no APNs) plus a
+   * silent, direct broadcastText into the dedicated chat.
+   */
+  server.on("activity", async (req) => {
+    const { phase, session, sessionId, tool, text, ts, result } = req.params as {
+      kind?: string;
+      phase?: string;
+      session?: string;
+      sessionId?: string;
+      tool?: string;
+      text?: string;
+      ts?: number;
+      result?: string;
+    };
+    if (typeof text !== "string" || !text) return { ok: false, error: "text is required" };
+    if (phase !== "next" && phase !== "done" && phase !== "failed") {
+      return { ok: false, error: `phase must be next|done|failed, got "${String(phase)}"` };
+    }
+    const sessionLabel = typeof session === "string" && session ? session : "unknown";
+    const event = {
+      kind: "activity" as const,
+      phase: phase as ActivityPhase,
+      session: sessionLabel,
+      ...(sessionId ? { sessionId } : {}),
+      tool: typeof tool === "string" ? tool : "?",
+      text,
+      ts: typeof ts === "number" ? ts : Date.now(),
+      ...(typeof result === "string" ? { result } : {}),
+    };
+    appendActivity(event);
+
+    // Live view — failures here never fail the call; the file already has it.
+    let forwarded = false;
+    const glyph = phase === "next" ? "▸" : phase === "done" ? "✓" : "✗";
+    const line = phase === "done"
+      ? `${glyph} [${sessionLabel}] ${text}${event.result ? ` — ${event.result}` : ""}`
+      : `${glyph} [${sessionLabel}] ${text}`;
+    try {
+      mqttPublishActivity(sessionLabel, {
+        kind: "activity",
+        phase,
+        session: sessionLabel,
+        ...(sessionId ? { sessionId } : {}),
+        tool: event.tool,
+        text,
+        ts: event.ts,
+        ...(event.result ? { result: event.result } : {}),
+      });
+      await broadcastText(line, ACTIVITY_SESSION_ID, true, { silent: true });
+      forwarded = true;
+    } catch (e) {
+      log(`[activity] forward to PAILot failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return { ok: true, result: { recorded: true, forwarded } };
   });
 
   /**

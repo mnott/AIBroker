@@ -201,7 +201,7 @@ function mqttPublish(topic: string, payload: Record<string, unknown>, opts?: { q
 }
 
 /** Publish a text message to a session output topic. */
-export function mqttPublishText(sessionId: string, content: string, messageId?: string, flags?: { meeting?: boolean; meetingId?: string }): { msgId: string; seq: number } {
+export function mqttPublishText(sessionId: string, content: string, messageId?: string, flags?: { meeting?: boolean; meetingId?: string; silent?: boolean }): { msgId: string; seq: number } {
   const msgId = messageId ?? randomUUID();
   const payload: Record<string, unknown> = {
     msgId,
@@ -215,6 +215,21 @@ export function mqttPublishText(sessionId: string, content: string, messageId?: 
   if (seq > 0) payload.seq = seq;
   mqttPublish("pailot/out", payload);
   return { msgId, seq };
+}
+
+/**
+ * Publish one activity event on the session's activity topic
+ * (`pailot/<session>/activity`, mirroring the `pailot/<session>/in|out` scheme).
+ *
+ * QoS 0 and no enqueue: activity is a live view, not a catch-up stream — a
+ * client that reconnects reads the tail from ~/.aibroker/activity.jsonl
+ * instead. No APNs push is ever triggered from this path.
+ *
+ * This is THE publish helper for activity: a later transport swap (aedes →
+ * NATS) changes mqttPublish only, so nothing else calls the broker directly.
+ */
+export function mqttPublishActivity(session: string, payload: Record<string, unknown>): void {
+  mqttPublish(`pailot/${session}/activity`, payload, { qos: 0 });
 }
 
 /** Publish a voice message to a session output topic. */
