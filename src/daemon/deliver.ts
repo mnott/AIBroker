@@ -23,7 +23,7 @@ import {
 } from "../core/state.js";
 import { typeWhenInputEmpty, type GuardResult } from "./pointer-guard.js";
 import {
-  findTranscript, transcriptSize, paneHasDialog, BLOCKED_REASON,
+  findTranscript, transcriptSize, paneHasDialog, paneNotReady, BLOCKED_REASON, NOT_READY_REASON,
   confirmTypedDelivery, confirmChannelDelivery,
 } from "./delivery-confirm.js";
 import { readSessionContentAsync } from "./session-content.js";
@@ -134,7 +134,9 @@ export async function wakeAndConfirm(
     });
   const blockedAtDialog = async (): Promise<WakeConfirmResult | null> => {
     const pane = await readPane(targetId);
-    if (pane === null || !paneHasDialog(pane)) return null;
+    if (pane === null) return null;
+    if (paneNotReady(pane)) return { delivered: false, queued: hadMailbox, via: "none", blocked: true, reason: NOT_READY_REASON };
+    if (!paneHasDialog(pane)) return null;
     return { delivered: false, queued: hadMailbox, via: "none", blocked: true, reason: BLOCKED_REASON };
   };
   const typedPointer = async (skipChannel: boolean, channelFallback = false): Promise<WakeConfirmResult> => {

@@ -192,3 +192,26 @@ test("mailbox-watch: re-types a stale message once, never a beat", async () => {
   drainSessionMailbox("mw-1");
   void listSessionMailboxes;
 });
+
+test("wakeAndConfirm: trust dialog / shell prompt target -> nothing typed, no Enter, queued", async () => {
+  const { wakeAndConfirm } = await import("../src/daemon/deliver.js");
+  const panes = [
+    "Accessing workspace:\n /x/SpritzPub\n Is this a project you created or one you trust?\n ❯ 1. No, exit\n   2. Yes, I trust this folder",
+    "Claude Code didn't start because this folder isn't trusted.\nuser@host SpritzPub %",
+  ];
+  for (const [i, pane] of panes.entries()) {
+    const s = wakeSetup();
+    let typed = 0, enters = 0;
+    const typer = (async () => { typed++; return { typed: true, ack: "ok" }; }) as any;
+    const r = await wakeAndConfirm(`nr-${i}`, POINTER, { ...s.deps, deposit: true, typer, enter: async () => { enters++; }, readPane: async () => pane });
+    assert.equal(r.delivered, false);
+    assert.equal((r as any).queued, true);
+    assert.equal((r as any).reason, "target not ready");
+    assert.equal(typed, 0); assert.equal(enters, 0);
+  }
+});
+
+test("paneNotReady: a live Claude prompt is ready", async () => {
+  const { paneNotReady } = await import("../src/daemon/delivery-confirm.js");
+  assert.equal(paneNotReady("some output\n╭──────╮\n│ > │\n╰──────╯\n  ? for shortcuts"), false);
+});
