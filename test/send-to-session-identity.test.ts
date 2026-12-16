@@ -852,6 +852,10 @@ test("send_to_session to a channel-live target types nothing and reports via cha
   _internal.runItermJxa = ((script: string) => {
     if (script.includes("aSession.text()")) return frame;
     if (script.includes("aSession.write")) { writes++; return "ok"; }
+    if (script.includes("aSession.contents()")) {
+      // The pane-read shape (session-content.ts): name, atShellPrompt, paiName, content.
+      return ["◑ Generic session content (claude)", "false", "", frame].join("\t");
+    }
     return APPLESCRIPT_ONE_LIVE_SESSION; // session listing and friends
   }) as never;
   const prevWait = process.env.AIBROKER_CONFIRM_WAIT_MS;
@@ -882,6 +886,7 @@ test("send_to_session to a channel-live target types nothing and reports via cha
     _internal.runItermJxa = original;
     invalidateSnapshotCache();
     await dropFacadeMemo();
+    (await import("../src/transport/sync-facade.js")).invalidateReadyCache(); // no stale shell verdict for the next test
   }
 }));
 
@@ -914,6 +919,10 @@ test("send_to_session to a channel-live target that never confirms falls back to
       }
       return "ok";
     }
+    if (script.includes("aSession.contents()")) {
+      // The pane-read shape (session-content.ts): name, atShellPrompt, paiName, content.
+      return ["◑ Generic session content (claude)", "false", "", frame].join("\t");
+    }
     return listing; // session listing and friends
   }) as never;
   const prevWait = process.env.AIBROKER_CONFIRM_WAIT_MS;
@@ -938,5 +947,6 @@ test("send_to_session to a channel-live target that never confirms falls back to
     _internal.runItermJxa = original;
     invalidateSnapshotCache();
     await dropFacadeMemo();
+    (await import("../src/transport/sync-facade.js")).invalidateReadyCache(); // no stale shell verdict for later tests
   }
 }));
