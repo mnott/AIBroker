@@ -1697,6 +1697,16 @@ export function registerCoreHandlers(
     // already made the message recoverable and a retry types the pointer once
     // the line clears.
     // A permission dialog is not a prompt: typing there is swallowed. Block.
+    // Test seam: shorten the delivery-confirmation waits so tests never burn
+    // the 10 s real-time default (CONFIRM_WAIT_MS). Unset in production.
+    const confirmTiming = (): { waitMs?: number; pollMs?: number } => {
+      const w = Number(process.env.AIBROKER_CONFIRM_WAIT_MS);
+      const p = Number(process.env.AIBROKER_CONFIRM_POLL_MS);
+      return {
+        ...(Number.isFinite(w) && w > 0 ? { waitMs: w } : {}),
+        ...(Number.isFinite(p) && p > 0 ? { pollMs: p } : {}),
+      };
+    };
     const blockedAtDialog = async () => {
       const pane = (await readSessionContentAsync(itermSessionId, 60, { fresh: true }).catch(() => null))?.content ?? null;
       if (pane === null || !paneHasDialog(pane)) return null;
@@ -1737,6 +1747,7 @@ export function registerCoreHandlers(
         enter: async () => undefined,
         sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
         now: () => Date.now(),
+        ...confirmTiming(),
       });
       if (seen) {
         const eventId = audit({
@@ -1767,6 +1778,7 @@ export function registerCoreHandlers(
         enter: () => sendEnterKey(itermSessionId),
         sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
         now: () => Date.now(),
+        ...confirmTiming(),
       });
       if (!c.delivered) ack = "no-ack";
     }

@@ -834,23 +834,107 @@ test("channel_poll registers a subscriber, returns unshown messages, ack hides t
 });
 
 test("send_to_session to a channel-live target types nothing and reports via channel", () => withStubLock(async () => {
-  const { registerChannelSubscriber: reg, peekSessionMailbox } = await import("../src/core/state.js");
+  const { registerChannelSubscriber: reg, peekSessionMailbox, rememberIdSession } = await import("../src/core/state.js");
+  const { appendFileSync, mkdirSync, writeFileSync } = await import("node:fs");
   setPersistentSessionName("session-live-1", "AIBroker");
   invalidateSnapshotCache();
+  // A transcript the channel event can land in: findTranscript scans
+  // $HOME/.claude/projects (HOME is this test's scratch dir).
+  const claudeId = "11111111-2222-3333-4444-555555555555";
+  const projDir = join(scratch, ".claude", "projects", "proj-chan-a");
+  mkdirSync(projDir, { recursive: true });
+  const transcript = join(projDir, `${claudeId}.jsonl`);
+  writeFileSync(transcript, JSON.stringify({ type: "user", message: { role: "user", content: "old turn" } }) + "\n");
+  rememberIdSession("session-live-1", claudeId);
   const original = _internal.runItermJxa;
   const frame = `output\n${"─".repeat(40)}\n❯ \n${"─".repeat(40)}\n  ? for shortcuts\n`;
-  _internal.runItermJxa = ((script: string) => (script.includes("aSession.text()") ? frame : APPLESCRIPT_ONE_LIVE_SESSION)) as never;
+  let writes = 0;
+  _internal.runItermJxa = ((script: string) => {
+    if (script.includes("aSession.text()")) return frame;
+    if (script.includes("aSession.write")) { writes++; return "ok"; }
+    return APPLESCRIPT_ONE_LIVE_SESSION; // session listing and friends
+  }) as never;
+  const prevWait = process.env.AIBROKER_CONFIRM_WAIT_MS;
+  const prevPoll = process.env.AIBROKER_CONFIRM_POLL_MS;
+  process.env.AIBROKER_CONFIRM_WAIT_MS = "3000";
+  process.env.AIBROKER_CONFIRM_POLL_MS = "50";
   try {
     reg("session-live-1");
     const handlers = registerAndCapture();
-    const r = await handlers.get("send_to_session")!(req({ params: { target: "AIBroker", message: "via chan" } }));
+    const send = handlers.get("send_to_session")!;
+    const p = send(req({ params: { target: "AIBroker", message: "via chan" } }));
+    // The channel event lands in the transcript a moment after the send.
+    setTimeout(() => appendFileSync(
+      transcript,
+      JSON.stringify({ type: "user", message: { role: "user", content: '<channel source="aibroker">[Session:AIBroker] via chan</channel>' } }) + "\n",
+    ), 100);
+    const r = await p;
     assert.equal(r.ok, true, JSON.stringify(r));
     const result = (r as any).result;
     assert.equal(result.via, "channel");
     assert.equal(result.delivered, true);
     assert.equal(result.queued, true);
+    assert.equal(writes, 0, "a confirmed channel delivery types nothing");
     assert.equal(peekSessionMailbox("session-live-1").length, 1);
   } finally {
+    if (prevWait === undefined) delete process.env.AIBROKER_CONFIRM_WAIT_MS; else process.env.AIBROKER_CONFIRM_WAIT_MS = prevWait;
+    if (prevPoll === undefined) delete process.env.AIBROKER_CONFIRM_POLL_MS; else process.env.AIBROKER_CONFIRM_POLL_MS = prevPoll;
+    _internal.runItermJxa = original;
+    invalidateSnapshotCache();
+    await dropFacadeMemo();
+  }
+}));
+
+test("send_to_session to a channel-live target that never confirms falls back to typing, not via channel", () => withStubLock(async () => {
+  const { registerChannelSubscriber: reg, peekSessionMailbox, drainSessionMailbox } = await import("../src/core/state.js");
+  setPersistentSessionName("session-live-2", "AIBroker2");
+  invalidateSnapshotCache();
+  drainSessionMailbox("session-live-2");
+  const original = _internal.runItermJxa;
+  const rule = "─".repeat(40);
+  const listing = ["session-live-2", "claude (node)", "/dev/ttys002", "◑ Generic session content (claude)"].join("\t");
+  // No transcript bound to this session: the only ways to confirm are the
+  // transcript or a drained mailbox. The stub drains the mailbox the moment
+  // the fallback TYPES the pointer — so the channel wait (undrained, no
+  // transcript) must expire unconfirmed first, then the typed pointer
+  // confirms through the drain.
+  let typedText: string | null = null;
+  let frame = `output\n${rule}\n❯ \n${rule}\n  ? for shortcuts\n`;
+  _internal.runItermJxa = ((script: string) => {
+    if (script.includes("aSession.text()")) return frame;
+    if (script.includes("aSession.write")) {
+      const m = script.match(/aSession\.write\(\{ text: ("(?:[^"\\]|\\.)*")/);
+      if (m) {
+        const text = JSON.parse(m[1]) as string;
+        if (text.startsWith("[Session:")) {
+          typedText = text;
+          drainSessionMailbox("session-live-2"); // the target reads its mailbox
+          frame = `${text}\noutput\n${rule}\n❯ \n${rule}\n  ? for shortcuts\n`; // left the box: submitted
+        }
+      }
+      return "ok";
+    }
+    return listing; // session listing and friends
+  }) as never;
+  const prevWait = process.env.AIBROKER_CONFIRM_WAIT_MS;
+  const prevPoll = process.env.AIBROKER_CONFIRM_POLL_MS;
+  process.env.AIBROKER_CONFIRM_WAIT_MS = "600";
+  process.env.AIBROKER_CONFIRM_POLL_MS = "50";
+  try {
+    reg("session-live-2");
+    const handlers = registerAndCapture();
+    const r = await handlers.get("send_to_session")!(req({ params: { target: "AIBroker2", message: "unconfirmed chan" } }));
+    assert.equal(r.ok, true, JSON.stringify(r));
+    const result = (r as any).result;
+    assert.notEqual(result.via, "channel", "an unconfirmed channel event is never reported as channel");
+    assert.equal(result.via, "typed");
+    assert.equal(result.channelFallback, true);
+    assert.equal(result.delivered, true);
+    assert.equal(typedText !== null, true, "the fallback typed the pointer");
+    assert.equal(peekSessionMailbox("session-live-2").length, 0, "the fallback delivery drained the mailbox");
+  } finally {
+    if (prevWait === undefined) delete process.env.AIBROKER_CONFIRM_WAIT_MS; else process.env.AIBROKER_CONFIRM_WAIT_MS = prevWait;
+    if (prevPoll === undefined) delete process.env.AIBROKER_CONFIRM_POLL_MS; else process.env.AIBROKER_CONFIRM_POLL_MS = prevPoll;
     _internal.runItermJxa = original;
     invalidateSnapshotCache();
     await dropFacadeMemo();
