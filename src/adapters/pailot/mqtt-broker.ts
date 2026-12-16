@@ -122,7 +122,7 @@ function mqttPublish(topic: string, payload: Record<string, unknown>, opts?: { q
 }
 
 /** Publish a text message to a session output topic. */
-export function mqttPublishText(sessionId: string, content: string, messageId?: string, flags?: { meeting?: boolean; meetingId?: string; silent?: boolean }): { msgId: string; seq: number } {
+export function mqttPublishText(sessionId: string, content: string, messageId?: string, flags?: { meeting?: boolean; meetingId?: string }): { msgId: string; seq: number } {
   const msgId = messageId ?? randomUUID();
   const payload: Record<string, unknown> = {
     msgId,

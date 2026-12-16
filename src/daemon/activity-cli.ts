@@ -17,7 +17,7 @@ function usage(): void {
 
 Log: ${activityPath()}
 
-The same events are mirrored live into the silent PAILot "Activity" chat.`);
+The same events are published live on pailot/<session>/activity (not shown as chat).`);
 }
 
 export async function runActivity(args: string[]): Promise<void> {

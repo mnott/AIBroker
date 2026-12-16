@@ -1577,7 +1577,7 @@ export async function broadcastText(
   text: string,
   sessionId?: string,
   direct?: boolean,
-  flags?: { meeting?: boolean; meetingId?: string; silent?: boolean },
+  flags?: { meeting?: boolean; meetingId?: string },
 ): Promise<void> {
   const resolvedSession = await liveSession(sessionId || resolveSessionId(sessionId));
   if (resolvedSession) lastOutboundSessionId = resolvedSession;
@@ -1613,14 +1613,7 @@ export async function broadcastText(
   // APNs push — always send. iOS suppresses the notification if the app is in foreground.
   // We can't reliably detect background state because iOS suspends the TCP socket
   // but the MQTT keepalive timeout (30s) hasn't fired yet.
-  //
-  // Exception: silent:true (the Activity feed) never pushes. The message still
-  // reaches connected clients over WS/MQTT; only the notification is skipped,
-  // so the chat stays visible without a badge or a wake.
-  if (flags?.silent) {
-    log(`[TRACE ${traceId}] silent text — APNs push skipped`);
-    addTrace({ traceId, event: "apns_push_skipped_silent", sessionId: resolvedSession, content_preview: contentPreview });
-  } else {
+  {
     let sessionName = "PAI";
     if (resolvedSession) {
       // Try hybrid manager first; if empty, scan iTerm directly for session name

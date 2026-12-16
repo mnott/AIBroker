@@ -1,16 +1,14 @@
 import "./home-guard.js";
 /**
  * test/activity.test.ts — the activity feed: append/rotate/filter, the IPC
- * route, and the no-push guarantee for the silent PAILot "Activity" chat.
+ * route, and the guarantee that activity is never mirrored into a chat.
  *
  * Pins three contracts:
  *  (a) appendActivity writes JSONL and rotates past 2 MB; readActivity
  *      filters by session substring and --last.
- *  (b) the `activity` IPC handler appends the event and forwards to PAILot
- *      with sessionId "activity", direct=true, silent=true; a bad phase is
- *      rejected; a forwarding failure still reports ok:true.
- *  (c) broadcastText with silent:true never calls apnsSendPush; without it
- *      the push goes out.
+ *  (b) the `activity` IPC handler appends the event and publishes it on
+ *      pailot/<session>/activity, and NEVER calls broadcastText (the app shows
+ *      an in-app banner per chat message); a bad phase is rejected.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -25,27 +23,11 @@ mkdirSync(join(scratch, ".aibroker"), { recursive: true });
 const ACTIVITY_FILE = join(scratch, "activity.jsonl");
 process.env.AIBROKER_ACTIVITY_FILE = ACTIVITY_FILE;
 
-// (c) needs the real gateway with a mocked APNs client; (b) needs core-handlers
-// to see a MOCKED gateway. Order matters: mock apns first, load the real
-// gateway, then replace gateway.js for the later core-handlers import.
-let pushCalls: Array<{ title: string }> = [];
-mock.module("../src/apns/client.js", {
-  namedExports: {
-    sendPush: async (title: string) => { pushCalls.push({ title }); },
-    registerToken: async () => {},
-    getTokens: async () => [],
-  },
-});
-
-const realGateway = await import("../src/adapters/pailot/gateway.js");
-
 const broadcasts: Array<{ text: string; sessionId?: string; direct?: boolean; flags?: Record<string, unknown> }> = [];
-let failBroadcast = false;
 mock.module("../src/adapters/pailot/gateway.js", {
   namedExports: {
     broadcastText: async (text: string, sessionId?: string, direct?: boolean, flags?: Record<string, unknown>) => {
       broadcasts.push({ text, sessionId, direct, flags });
-      if (failBroadcast) throw new Error("gateway down");
     },
     broadcastVoice: async () => {},
     broadcastImage: async () => {},
@@ -55,6 +37,7 @@ mock.module("../src/adapters/pailot/gateway.js", {
   },
 });
 
+const { setMqttOutTap } = await import("../src/adapters/pailot/mqtt-broker.js");
 const { registerCoreHandlers } = await import("../src/daemon/core-handlers.js");
 const { appendActivity, readActivity, renderActivity, activityPath } = await import("../src/daemon/activity.js");
 const { setAppDir } = await import("../src/core/persistence.js");
@@ -116,27 +99,32 @@ test("appendActivity rotates to .1 past the 2 MB cap", () => {
 
 // ── (b) IPC route ───────────────────────────────────────────────────────────
 
-test("activity handler appends and forwards silent+direct to the Activity chat", async () => {
+test("activity handler appends, publishes the topic, never calls broadcastText", async () => {
   broadcasts.length = 0;
+  const published: Array<{ topic: string; qos: number; json: string }> = [];
+  setMqttOutTap((topic, json, opts) => { published.push({ topic, qos: opts.qos, json }); }, "activity-test");
   const handlers = registerAndCapture();
-  const r = await handlers.get("activity")!(req("activity", {
-    kind: "activity", phase: "done", session: "MySession", sessionId: "sid-1",
-    tool: "clickr", text: "clicked Save", ts: 5000, result: "saved",
-  }));
+  let r;
+  try {
+    r = await handlers.get("activity")!(req("activity", {
+      kind: "activity", phase: "done", session: "MySession", sessionId: "sid-1",
+      tool: "clickr", text: "clicked Save", ts: 5000, result: "saved",
+    }));
+  } finally {
+    setMqttOutTap(null, "activity-test");
+  }
   assert.equal(r.ok, true);
-  assert.deepEqual((r as any).result, { recorded: true, forwarded: true });
 
   const appended = readActivity({ session: "MySession" });
   assert.equal(appended.length, 1);
   assert.equal(appended[0].phase, "done");
   assert.equal(appended[0].result, "saved");
 
-  assert.equal(broadcasts.length, 1);
-  const b = broadcasts[0];
-  assert.equal(b.sessionId, "activity", "dedicated Activity chat");
-  assert.equal(b.direct, true);
-  assert.deepEqual(b.flags, { silent: true });
-  assert.match(b.text, /^✓ \[MySession\] clicked Save — saved$/);
+  assert.equal(published.length, 1);
+  assert.equal(published[0].topic, "pailot/MySession/activity");
+  assert.equal(published[0].qos, 0);
+  assert.equal(JSON.parse(published[0].json).text, "clicked Save");
+  assert.equal(broadcasts.length, 0, "activity must not be mirrored into a chat");
 });
 
 test("activity handler rejects a bad phase and missing text", async () => {
@@ -146,27 +134,4 @@ test("activity handler rejects a bad phase and missing text", async () => {
   assert.match((bad as any).error, /phase/);
   const noText = await handlers.get("activity")!(req("activity", { phase: "next", session: "S", tool: "t", ts: 1 }));
   assert.equal(noText.ok, false);
-});
-
-test("activity handler still ok:true when forwarding fails", async () => {
-  broadcasts.length = 0;
-  failBroadcast = true;
-  try {
-    const handlers = registerAndCapture();
-    const r = await handlers.get("activity")!(req("activity", { phase: "next", session: "S", tool: "t", text: "boom", ts: 1 }));
-    assert.equal(r.ok, true);
-    assert.deepEqual((r as any).result, { recorded: true, forwarded: false });
-  } finally {
-    failBroadcast = false;
-  }
-});
-
-// ── (c) silent broadcastText never pushes ───────────────────────────────────
-
-test("broadcastText silent:true skips APNs; without it the push goes out", async () => {
-  pushCalls = [];
-  await realGateway.broadcastText("quiet", "act-sess", true, { silent: true });
-  assert.equal(pushCalls.length, 0, "silent text must not push");
-  await realGateway.broadcastText("loud", "act-sess", true, undefined);
-  assert.equal(pushCalls.length, 1, "normal text still pushes");
 });
