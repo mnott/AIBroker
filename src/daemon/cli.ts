@@ -55,6 +55,7 @@ function printCommandList(): void {
   console.log("  uninstall          Remove what setup added (--purge also deletes ~/.aibroker)");
   console.log("  create-adapter     Scaffold a new adapter project");
   console.log("  ota <sub>          OTA hub: up|down|status|logs|setup-serve|publish (publish prints the install URL)");
+  console.log("  nats <sub>         Optional NATS broker backend for PAILot: setup|start|stop|status (switch with pailot.broker in config.json)");
   console.log("  sessions <sub>     Session backup: snapshot|restore|checkpoint|list|install");
   console.log("  dispatch <project> Deliver a work order to a project's session (--stdin --json)");
   console.log("  ask <project>      Ask a session a question and wait for its reply (--stdin --json)");
@@ -137,6 +138,7 @@ if (helpRequested && command !== undefined && command !== "help" && command !== 
       "Scaffold a new adapter project from the built-in template.",
     ],
     ota: ["Usage: aibroker ota <up|down|status|logs|setup-serve|publish>", "", "OTA install hub (Docker + Tailscale Serve).", "publish: aibroker ota publish --slug S --name N --bundle B --version V --platform ios|android [--build N] <file>  (prints the install URL)."],
+    nats: ["Usage: aibroker nats <setup|start|stop|status>", "", "Optional nats-server backend for the PAILot MQTT broker (aedes stays the default).", "setup: brew install nats-server if missing, write ~/.aibroker/nats/nats.conf + com.aibroker.nats plist. start|stop: launchd. status: launchd + /varz.", "Never edits config.json: set {\"pailot\":{\"broker\":\"nats\"}} yourself and restart the daemon."],
     sessions: ["Usage: aibroker sessions <snapshot|restore|checkpoint|list|install>", "", "Session backup."],
     dispatch: ["Usage: aibroker dispatch <project> [--stdin --json]", "", "Deliver a work order to a project's session."],
     ask: ["Usage: aibroker ask <project> [--stdin --json]", "", "Ask a session a question and wait for its reply."],
@@ -251,6 +253,12 @@ switch (command) {
   case "doctor": {
     const { runDoctor } = await import("./doctor.js");
     await runDoctor(rest);
+    break;
+  }
+
+  case "nats": {
+    const { runNats } = await import("../adapters/pailot/nats-setup.js");
+    await runNats(rest);
     break;
   }
 
@@ -609,6 +617,6 @@ switch (command) {
 
   default:
     console.error(`Unknown command: ${command}`);
-    console.error("Usage: aibroker [start|status|stop|restart|launch|send|broadcast|ping|setup|doctor|uninstall|create-adapter|ota|sessions|dispatch|ask|audit|activity|inbound|issue|agentish|help]");
+    console.error("Usage: aibroker [start|status|stop|restart|launch|send|broadcast|ping|setup|doctor|uninstall|create-adapter|ota|nats|sessions|dispatch|ask|audit|activity|inbound|issue|agentish|help]");
     process.exit(1);
 }
