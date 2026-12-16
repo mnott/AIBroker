@@ -314,7 +314,7 @@ Send a message to another iTerm2 session by depositing it into that session's AI
 | `mode` | `"auto"` \| `"mailbox"`? | `auto` (default) = mailbox delivery as always; `mailbox` = explicit mailbox. A target marked `native` in `aibroker_sessions` can instead be reached with SendMessage; use this tool when SendMessage errors. |
 | `mailboxOnly` | boolean? | Store the message in the target's mailbox and type nothing into its terminal; delivered at the target's next prompt. Default false. |
 
-**Returns:** One of `Delivered to session "<name>" — typed pointer observed submitted.` (`delivered: true`), `Queued for session "<name>" — ...` (`delivered: false, queued: true`: typed but unconfirmed, probably mid-task; the message is in its mailbox regardless), or `Sent to session "<name>", but not confirmed and not queued — ...`. Do not read success as "they have seen it".
+**Returns:** One of `Delivered to session "<name>" — typed pointer observed submitted.` (`delivered: true`: the pointer reached the target transcript or its mailbox entry was drained; one Enter retry is made first), `Blocked ...` (`blocked: true`: a permission dialog is open, nothing typed), `Queued for session "<name>" — ...` (`delivered: false, queued: true`: typed but unconfirmed, probably mid-task; the message is in its mailbox regardless), or `Sent to session "<name>", but not confirmed and not queued — ...`. Do not read success as "they have seen it".
 
 ---
 
