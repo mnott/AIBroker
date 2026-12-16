@@ -100,3 +100,31 @@ test("launch script polls for the shell prompt instead of sleeping a fixed 1.5s"
   assert.ok(script.indexOf("session.isAtShellPrompt()") < script.indexOf('session.write({ text: "\\u0015", newline: false });'),
     "the guard still runs before any write");
 });
+
+// ── folder trust pre-accept (2026-12-16 SpritzPub: trust dialog took Enter as "No, exit") ──
+import { mkdtempSync, writeFileSync as wf, readFileSync as rf, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join as pjoin } from "node:path";
+import { ensureProjectTrusted } from "../src/core/claude-trust.js";
+
+test("ensureProjectTrusted trusts the path, leaves other keys and projects untouched", () => {
+  const dir = mkdtempSync(pjoin(tmpdir(), "trust-"));
+  const f = pjoin(dir, "claude.json");
+  const before = { numStartups: 7, projects: { "/a/other": { hasTrustDialogAccepted: false, x: 1 }, "/a/mine": { allowedTools: ["t"] } } };
+  wf(f, JSON.stringify(before));
+  assert.equal(ensureProjectTrusted("/a/mine", f), true);
+  const after = JSON.parse(rf(f, "utf-8"));
+  assert.equal(after.projects["/a/mine"].hasTrustDialogAccepted, true);
+  assert.deepEqual(after.projects["/a/mine"].allowedTools, ["t"]);
+  assert.deepEqual(after.projects["/a/other"], before.projects["/a/other"]);
+  assert.equal(after.numStartups, 7);
+  assert.deepEqual(readdirSync(dir), ["claude.json"], "no temp file left behind");
+});
+
+test("ensureProjectTrusted does not write a corrupt file", () => {
+  const dir = mkdtempSync(pjoin(tmpdir(), "trust-"));
+  const f = pjoin(dir, "claude.json");
+  wf(f, "{ not json");
+  assert.equal(ensureProjectTrusted("/a/mine", f), false);
+  assert.equal(rf(f, "utf-8"), "{ not json");
+});

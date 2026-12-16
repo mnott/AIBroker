@@ -32,6 +32,22 @@ export function paneHasDialog(pane: string): boolean {
     || /Esc to cancel · Tab to amend/.test(tail);
 }
 
+export const NOT_READY_REASON = "target not ready";
+
+/**
+ * The pane is not a Claude Code session waiting at its prompt: Claude's folder
+ * trust dialog, or a bare shell prompt (Claude not started / exited). Typing
+ * or sending Enter there answers the dialog ("No, exit") or runs shell input.
+ */
+export function paneNotReady(pane: string): boolean {
+  const lines = pane.split("\n").filter((l) => l.trim()).slice(-20);
+  const tail = lines.join("\n");
+  if (/Is this a project you created or one you trust|Yes, I trust this folder|isn't trusted|Accessing workspace/i.test(tail)) return true;
+  const claudeUi = /\? for shortcuts|bypass permissions|esc to interrupt|accept edits|╭─|│\s*>|❯/.test(tail);
+  const last = lines[lines.length - 1] ?? "";
+  return !claudeUi && /(?:[%$#➜❯>])\s*$/.test(last.trim());
+}
+
 /** Path of the transcript for a Claude session uuid, or null. */
 export function findTranscript(uuid: string, projectsDir = join(homedir(), ".claude", "projects")): string | null {
   try {

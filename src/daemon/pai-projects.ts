@@ -17,6 +17,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { log } from "../core/log.js";
 import { withChannelFlag } from "../core/claude-launch.js";
+import { ensureProjectTrusted } from "../core/claude-trust.js";
 import { loadJson, saveJson } from "../core/json-store.js";
 import { getPersistentNameForDir } from "../core/persistence.js";
 import { createClaudeSession } from "../adapters/iterm/sessions.js";
@@ -526,6 +527,10 @@ export async function launchResolvedPaiProject(
     );
     rootPath = observed;
   }
+
+  // Registered = trusted: skip Claude's folder trust dialog (a dialog that
+  // takes Enter as "No, exit").
+  ensureProjectTrusted(rootPath);
 
   // Get effective config (project overrides global defaults)
   const effective = await getEffectiveConfig(name) ?? project.sessionConfig ?? {};
