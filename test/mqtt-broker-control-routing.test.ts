@@ -347,3 +347,57 @@ test("flow page: non-GET methods are 405", async () => {
     assert.equal(res.status, 405);
   });
 });
+
+// --- broker backend selection + nats pure helpers ---
+import { writeFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadPailotBroker } from "../src/adapters/pailot/mqtt-broker.js";
+import { renderNatsConf, renderNatsPlist } from "../src/adapters/pailot/nats-setup.js";
+import { subjectToTopic, mqttClientIdsFromConnz } from "../src/adapters/pailot/mqtt-backend-nats.js";
+
+test("loadPailotBroker: nats only on an explicit pailot.broker=nats", () => {
+  const dir = mkdtempSync(join(tmpdir(), "broker-cfg-"));
+  const f = join(dir, "config.json");
+  assert.equal(loadPailotBroker(f), "aedes"); // missing file
+  writeFileSync(f, "{not json");
+  assert.equal(loadPailotBroker(f), "aedes");
+  writeFileSync(f, JSON.stringify({ pailot: { broker: "other" } }));
+  assert.equal(loadPailotBroker(f), "aedes");
+  writeFileSync(f, JSON.stringify({}));
+  assert.equal(loadPailotBroker(f), "aedes");
+  writeFileSync(f, JSON.stringify({ pailot: { broker: "nats" } }));
+  assert.equal(loadPailotBroker(f), "nats");
+});
+
+test("renderNatsConf: same cert/key, user pailot, loopback-only client+monitor, no token => no auth", () => {
+  const base = { serverName: "h", clientPort: 4222, monitorPort: 8222, mqttPort: 8765, tlsCert: "/c/cert.pem", tlsKey: "/c/key.pem", storeDir: "/s/js" };
+  const withTok = renderNatsConf({ ...base, token: "sekret", mqttHost: "127.0.0.1" });
+  assert.match(withTok, /cert_file: "\/c\/cert.pem"/);
+  assert.match(withTok, /key_file: "\/c\/key.pem"/);
+  assert.match(withTok, /listen: 127\.0\.0\.1:4222/);
+  assert.match(withTok, /http: 127\.0\.0\.1:8222/);
+  assert.match(withTok, /port: 8765/);
+  assert.match(withTok, /user: pailot/);
+  assert.match(withTok, /password: "sekret"/);
+  assert.match(withTok, /host: "127\.0\.0\.1"/);
+  assert.match(withTok, /# leafnodes \{/);
+  assert.doesNotMatch(withTok, /^leafnodes/m);
+  const noTok = renderNatsConf(base);
+  assert.doesNotMatch(noTok, /authorization|password|user:/);
+  assert.doesNotMatch(noTok, /^\s*host:/m);
+  const plist = renderNatsPlist({ natsServer: "/x/nats-server", confPath: "/x/nats.conf", logDir: "/x/logs" });
+  assert.match(plist, /com\.aibroker\.nats/);
+  assert.match(plist, /<string>-c<\/string>/);
+  assert.match(plist, /nats\.err\.log/);
+});
+
+test("nats helpers: subject->topic and connz mqtt client ids", () => {
+  assert.equal(subjectToTopic("pailot.s1.in"), "pailot/s1/in");
+  assert.equal(subjectToTopic("pailot.device.token"), "pailot/device/token");
+  assert.deepEqual(
+    mqttClientIdsFromConnz({ connections: [{ mqtt_client: "pailot-1" }, { mqtt_client: "" }, { cid: 3 }, { mqtt_client: "aibroker-loopback" }] }),
+    ["pailot-1", "aibroker-loopback"],
+  );
+  assert.deepEqual(mqttClientIdsFromConnz(null), []);
+});

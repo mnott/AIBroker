@@ -9,117 +9,40 @@
  * See Notes/SPEC-mqtt-pailot.md for the full protocol specification.
  */
 
-import { createServer as createTlsServer } from "node:tls";
-import { type Server } from "node:net";
-import { randomUUID } from "node:crypto";
-import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
-import { timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { homedir, hostname } from "node:os";
+import { join } from "node:path";
 import { log } from "../../core/log.js";
-import { hostname } from "node:os";
 import { enqueue } from "./message-queue.js";
 import { listLocalAddresses, startAdvertising, stopAdvertising, watchAddresses } from "./hub-discovery.js";
+import type { MqttBackend, MqttBackendHooks } from "./mqtt-backend.js";
+import { createAedesBackend } from "./mqtt-backend-aedes.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-const require = createRequire(import.meta.url);
-
-// aedes is an ESM package — use dynamic import with named export
-let AedesFactory: any;
-let aedesLoaded = false;
-
-async function loadAedes(): Promise<boolean> {
-  if (aedesLoaded) return !!AedesFactory;
-  aedesLoaded = true;
-  try {
-    const mod: any = await import("aedes");
-    AedesFactory = mod.Aedes;
-    if (!AedesFactory?.createBroker) {
-      log("[MQTT] aedes.Aedes.createBroker not found — wrong version?");
-      return false;
-    }
-    return true;
-  } catch (err) {
-    log(`[MQTT] failed to load aedes: ${err instanceof Error ? err.message : err}`);
-    return false;
-  }
-}
-
-// --- TLS certificate management ---
-
-const TLS_DIR = join(process.env.HOME ?? "/tmp", ".aibroker", "tls");
-const TLS_CERT = join(TLS_DIR, "cert.pem");
-const TLS_KEY = join(TLS_DIR, "key.pem");
+export type PailotBrokerKind = "aedes" | "nats";
 
 /**
- * Ensure a self-signed TLS certificate exists at ~/.aibroker/tls/.
- * Generates one using openssl if missing. Returns { key, cert } buffers.
+ * Which backend serves the app: key `pailot.broker` in ~/.aibroker/config.json.
+ * Anything but "nats" (missing key, missing or invalid file) is "aedes".
  */
-function ensureTlsCert(): { key: Buffer; cert: Buffer } | null {
+export function loadPailotBroker(path: string = join(homedir(), ".aibroker", "config.json")): PailotBrokerKind {
   try {
-    if (!existsSync(TLS_CERT) || !existsSync(TLS_KEY)) {
-      log("[MQTT] TLS: generating self-signed certificate...");
-      mkdirSync(TLS_DIR, { recursive: true });
-
-      // Generate a 2048-bit RSA key and a self-signed cert valid for 10 years
-      execFileSync("openssl", [
-        "req",
-        "-x509",
-        "-newkey", "rsa:2048",
-        "-keyout", TLS_KEY,
-        "-out", TLS_CERT,
-        "-days", "3650",
-        "-nodes",
-        "-subj", "/CN=aibroker.local/O=AIBroker/C=CH",
-        "-addext", "subjectAltName=DNS:aibroker.local,DNS:localhost,IP:127.0.0.1",
-      ], { stdio: "pipe" });
-
-      log(`[MQTT] TLS: certificate generated at ${TLS_DIR}`);
-    } else {
-      log("[MQTT] TLS: using existing certificate");
-    }
-
-    return {
-      key: readFileSync(TLS_KEY),
-      cert: readFileSync(TLS_CERT),
-    };
-  } catch (err) {
-    log(`[MQTT] TLS: certificate setup failed: ${err instanceof Error ? err.message : err}`);
-    return null;
-  }
+    const v = (JSON.parse(readFileSync(path, "utf8")) as { pailot?: { broker?: unknown } }).pailot?.broker;
+    return v === "nats" ? "nats" : "aedes";
+  } catch { return "aedes"; }
 }
-
-// --- Loopback MQTT client for server-side publishing ---
-let loopbackClient: any = null;
-let loopbackReady = false;
 
 // --- State ---
 
-let broker: any = null;
-let mqttServer: Server | null = null;
+let backend: MqttBackend | null = null;
 let stopAddressWatch: (() => void) | null = null;
 let hubPort = 0;
 let hubTls = false;
 let hubVersion = "";
 
-/** Returns "ip:port" for a connected client, or "unknown" if unavailable. */
-function remoteOf(client: any): string {
-  const addr = client?.conn?.remoteAddress;
-  if (!addr) return "unknown";
-  const ip = addr.startsWith("::ffff:") ? addr.slice(7) : addr;
-  const port = client?.conn?.remotePort;
-  return port ? `${ip}:${port}` : ip;
-}
-
-/** Set of currently connected MQTT client IDs. */
-const connectedClients = new Set<string>();
-
 /** Returns the number of currently connected MQTT clients. */
 export function getMqttClientCount(): number {
-  return connectedClients.size;
+  return backend?.clientIds().length ?? 0;
 }
 
 /**
@@ -135,8 +58,22 @@ export function getMqttClientCount(): number {
  */
 export function getMqttAppClientCount(): number {
   let n = 0;
-  for (const id of connectedClients) if (id.startsWith("pailot")) n++;
+  for (const id of backend?.clientIds() ?? []) if (id.startsWith("pailot")) n++;
   return n;
+}
+
+/** Test hook: the active backend name, or null when none runs. */
+export function mqttBackendName(): string | null {
+  return backend?.name ?? null;
+}
+
+/** Returns "ip:port" for a connected client, or "unknown" if unavailable. */
+function remoteOf(client: any): string {
+  const addr = client?.conn?.remoteAddress;
+  if (!addr) return "unknown";
+  const ip = addr.startsWith("::ffff:") ? addr.slice(7) : addr;
+  const port = client?.conn?.remotePort;
+  return port ? `${ip}:${port}` : ip;
 }
 
 /** Dedup set for inbound messages from app clients. */
@@ -179,29 +116,13 @@ function mqttPublish(topic: string, payload: Record<string, unknown>, opts?: { q
     catch (err) { log(`[MQTT] out tap error on ${topic}: ${err}`); }
   }
   if (skip) return;
-  if (!broker) { log(`[MQTT] publish skipped (no broker): ${topic}`); return; }
+  if (!backend) { log(`[MQTT] publish skipped (no broker): ${topic}`); return; }
   log(`[MQTT] → ${topic} (${json.length} bytes)`);
-  const qos = opts?.qos ?? 1;
-  const retain = opts?.retain ?? false;
-
-  if (loopbackClient && loopbackReady) {
-    loopbackClient.publish(topic, json, { qos, retain }, (err: Error | null) => {
-      if (err) log(`[MQTT] loopback publish error on ${topic}: ${err.message}`);
-    });
-    return;
-  }
-
-  const buf = Buffer.from(json);
-  broker.publish(
-    { topic, payload: buf, qos, retain, cmd: "publish" },
-    (err: Error | null) => {
-      if (err) log(`[MQTT] publish error on ${topic}: ${err.message}`);
-    },
-  );
+  backend.publish(topic, json, { qos: opts?.qos ?? 1, retain: opts?.retain ?? false });
 }
 
 /** Publish a text message to a session output topic. */
-export function mqttPublishText(sessionId: string, content: string, messageId?: string, flags?: { meeting?: boolean; meetingId?: string }): { msgId: string; seq: number } {
+export function mqttPublishText(sessionId: string, content: string, messageId?: string, flags?: { meeting?: boolean; meetingId?: string; silent?: boolean }): { msgId: string; seq: number } {
   const msgId = messageId ?? randomUUID();
   const payload: Record<string, unknown> = {
     msgId,
@@ -215,6 +136,21 @@ export function mqttPublishText(sessionId: string, content: string, messageId?: 
   if (seq > 0) payload.seq = seq;
   mqttPublish("pailot/out", payload);
   return { msgId, seq };
+}
+
+/**
+ * Publish one activity event on the session's activity topic
+ * (`pailot/<session>/activity`, mirroring the `pailot/<session>/in|out` scheme).
+ *
+ * QoS 0 and no enqueue: activity is a live view, not a catch-up stream — a
+ * client that reconnects reads the tail from ~/.aibroker/activity.jsonl
+ * instead. No APNs push is ever triggered from this path.
+ *
+ * This is THE publish helper for activity: a later transport swap (aedes →
+ * NATS) changes mqttPublish only, so nothing else calls the broker directly.
+ */
+export function mqttPublishActivity(session: string, payload: Record<string, unknown>): void {
+  mqttPublish(`pailot/${session}/activity`, payload, { qos: 0 });
 }
 
 /** Publish a voice message to a session output topic. */
@@ -534,212 +470,104 @@ export function resolveMqttBindHost(_token: string | undefined, bindEnv?: string
   return bindEnv || undefined;
 }
 
+const hooks: MqttBackendHooks = {
+  inbound: (packet, client) => handleInboundPublish(packet, client),
+  clientChanged(id, connected, remote, total) {
+    if (connected) {
+      log(`[MQTT] client connected: ${id} from ${remote} (total: ${total})`);
+      // Clear the home-screen badge when a real PAILot app connects: resets the
+      // in-memory counter AND sends a silent push so iOS repaints the icon to 0.
+      if (id.startsWith("pailot")) {
+        import("../../apns/client.js").then(m => m.sendBadgeClear()).catch(() => {});
+      }
+    } else {
+      log(`[MQTT] client disconnected: ${id} from ${remote} (total: ${total})`);
+    }
+  },
+};
+
 /**
- * Start the embedded aedes MQTT broker.
+ * Start the PAILot MQTT broker on the backend chosen by pailot.broker in
+ * config.json (aedes by default). A nats backend that cannot start falls back
+ * to aedes so the app is never left without a broker.
  * @param version — daemon version string for status messages
  */
 export async function startMqttBroker(version?: string): Promise<void> {
-  if (!await loadAedes() || !AedesFactory) {
-    log("[MQTT] aedes not available — MQTT broker disabled");
-    return;
-  }
-
   const MQTT_PORT = parseInt(process.env.MQTT_PORT ?? process.env.PAILOT_PORT ?? "8765", 10);
   const MQTT_TOKEN = process.env.MQTT_TOKEN;
   const bindHost = resolveMqttBindHost(MQTT_TOKEN, process.env.MQTT_BIND);
   log(`[MQTT] bind host: ${bindHost ?? "all interfaces"}`);
   if (!MQTT_TOKEN) log("[MQTT] no MQTT_TOKEN: unauthenticated broker on all interfaces (TLS); set MQTT_TOKEN to require auth");
+  const startOpts = { port: MQTT_PORT, token: MQTT_TOKEN, bindHost, version };
 
-  // Build aedes options
-  const aedesOpts: Record<string, unknown> = {
-    // Allow large payloads (files, images) — 50MB max
-    maxPayload: 50 * 1024 * 1024,
-  };
-
-  // Authentication: only enforce if MQTT_TOKEN is set
-  if (MQTT_TOKEN) {
-    aedesOpts.authenticate = (
-      _client: any,
-      username: string | undefined,
-      password: Buffer | undefined,
-      callback: (error: Error | null, authenticated: boolean) => void,
-    ) => {
-      const valid = mqttCredentialsValid(MQTT_TOKEN, username, password);
-      if (!valid) {
-        log(`[MQTT] auth failed for user="${username ?? "(none)"}"`);
-      }
-      callback(null, valid);
-    };
+  const kind = loadPailotBroker();
+  log(`[MQTT] broker backend: ${kind}`);
+  let chosen: MqttBackend | null = null;
+  if (kind === "nats") {
+    const { createNatsBackend } = await import("./mqtt-backend-nats.js");
+    const nats = createNatsBackend();
+    try { await nats.start(startOpts, hooks); chosen = nats; }
+    catch (err) {
+      log(`[MQTT] !!! nats backend failed to start (${err instanceof Error ? err.message : err}) — FALLING BACK to aedes`);
+      nats.stop();
+    }
   }
-
-  // Authorization: only allow pailot/ topics
-  aedesOpts.authorizePublish = (
-    _client: any,
-    packet: any,
-    callback: (error: Error | null) => void,
-  ) => {
-    // Allow pailot/ topics and the device token registration topic
-    if (packet.topic.startsWith("pailot/")) {
-      callback(null);
-    } else {
-      callback(new Error("Unauthorized topic"));
+  if (!chosen) {
+    const aedes = createAedesBackend(mqttCredentialsValid);
+    try { await aedes.start(startOpts, hooks); chosen = aedes; }
+    catch (err) {
+      log(`[MQTT] aedes not available — MQTT broker disabled: ${err instanceof Error ? err.message : err}`);
+      aedes.stop();
+      return;
     }
-  };
-
-  aedesOpts.authorizeSubscribe = (
-    _client: any,
-    sub: any,
-    callback: (error: Error | null, sub: any) => void,
-  ) => {
-    if (sub.topic.startsWith("pailot/")) {
-      callback(null, sub);
-    } else {
-      callback(new Error("Unauthorized topic"), sub);
-    }
-  };
-
-  broker = await AedesFactory.createBroker(aedesOpts);
-
-  // --- Handle inbound messages from app clients ---
-  broker.on("publish", handleInboundPublish);
-
-  // --- Delivery confirmation: log when broker delivers to a subscriber ---
-  broker.on("delivered", (packet: any, client: any) => {
-    const clientId = client?.id ?? "unknown";
-    const topic = packet?.topic ?? "?";
-    log(`[TRACE] delivered to ${clientId} on ${topic}`);
-  });
-
-  // No connect throttle: closing a fast reconnect makes the app reconnect
-  // again and turns one duplicate into an endless connect/close flap. The
-  // app serializes its own connects, and aedes already evicts a stale
-  // session when a new connection arrives with the same client id.
-
-  // --- Connection events ---
-  broker.on("client", (client: any) => {
-    const id = client?.id ?? "unknown";
-    connectedClients.add(id);
-    log(`[MQTT] client connected: ${id} from ${remoteOf(client)} (total: ${connectedClients.size})`);
-    // Clear the home-screen badge when a real PAILot app connects: resets the
-    // in-memory counter AND sends a silent push so iOS repaints the icon to 0.
-    if (id.startsWith("pailot")) {
-      import("../../apns/client.js").then(m => m.sendBadgeClear()).catch(() => {});
-    }
-  });
-
-  broker.on("clientDisconnect", (client: any) => {
-    const id = client?.id ?? "unknown";
-    connectedClients.delete(id);
-    log(`[MQTT] client disconnected: ${id} from ${remoteOf(client)} (total: ${connectedClients.size})`);
-  });
-
-  broker.on("clientError", (client: any, err: Error) => {
-    log(`[MQTT] client error (${client?.id ?? "unknown"} from ${remoteOf(client)}): ${err.message}`);
-  });
-
-  // --- Start TLS server ---
-  const tlsCreds = ensureTlsCert();
-  if (tlsCreds) {
-    mqttServer = createTlsServer({ key: tlsCreds.key, cert: tlsCreds.cert }, broker.handle) as unknown as Server;
-    log("[MQTT] TLS enabled");
-  } else {
-    // Fallback: plain TCP if TLS setup fails (openssl not available, etc.)
-    log("[MQTT] WARNING: TLS setup failed — falling back to plain TCP (not recommended)");
-    const { createServer: createTcpServer } = await import("node:net");
-    mqttServer = createTcpServer(broker.handle);
   }
+  backend = chosen;
 
-  mqttServer.on("error", (err: Error) => {
-    log(`[MQTT] server error: ${err.message}`);
-  });
+  // Publish initial "ready" status — delay for loopback to connect
+  setTimeout(() => mqttPublishStatus("ready", version), 500);
 
-  const onListening = async () => {
-    log(`[MQTT] broker listening on port ${MQTT_PORT}${MQTT_TOKEN ? " (auth enabled)" : " (no auth)"}${tlsCreds ? " [TLS]" : " [PLAIN TCP]"}`);
-
-    // Start loopback MQTT client for server-side publishing.
-    // broker.publish() doesn't deliver to MQTT protocol clients in aedes 1.0.x.
-    try {
-      const mqtt = await import("mqtt");
-      const connectOpts: Record<string, unknown> = {
-        clientId: "aibroker-loopback",
-        clean: true,
-        connectTimeout: 3000,
-      };
-      if (MQTT_TOKEN) {
-        connectOpts.username = "pailot";
-        connectOpts.password = MQTT_TOKEN;
-      }
-      const protocol = tlsCreds ? "mqtts" : "mqtt";
-      if (tlsCreds) connectOpts.rejectUnauthorized = false;
-      loopbackClient = mqtt.connect(`${protocol}://127.0.0.1:${MQTT_PORT}`, connectOpts);
-      loopbackClient.on("connect", () => {
-        loopbackReady = true;
-        log("[MQTT] loopback client connected");
-      });
-      loopbackClient.on("error", (err: Error) => log(`[MQTT] loopback error: ${err.message}`));
-      loopbackClient.on("close", () => { loopbackReady = false; });
-    } catch (err) {
-      log(`[MQTT] loopback client failed: ${err instanceof Error ? err.message : err}`);
+  // Clear any stale retained screenshot from previous versions.
+  // Retained screenshots cause iOS clients to drop the TLS connection
+  // immediately on subscribe due to the large payload.
+  setTimeout(() => {
+    if (backend?.loopbackReady()) {
+      backend.publish("pailot/out", "", { qos: 0, retain: true });
+      log("[MQTT] cleared retained pailot/out (screenshot purge)");
     }
+  }, 700);
 
-    // Publish initial "ready" status — delay for loopback to connect
-    setTimeout(() => mqttPublishStatus("ready", version), 500);
-
-    // Clear any stale retained screenshot from previous versions.
-    // Retained screenshots cause iOS clients to drop the TLS connection
-    // immediately on subscribe due to the large payload.
-    setTimeout(() => {
-      if (loopbackClient && loopbackReady) {
-        loopbackClient.publish("pailot/out", "", { qos: 0, retain: true });
-        log("[MQTT] cleared retained pailot/out (screenshot purge)");
-      }
-    }, 700);
-
-    // Advertise via Bonjour/mDNS so PAILot app can auto-discover on any shared network
-    hubPort = MQTT_PORT;
-    hubTls = !!tlsCreds;
-    hubVersion = version ?? "";
-    const adv = { port: MQTT_PORT, tls: !!tlsCreds, version: hubVersion, hubId: hostname() };
+  // Advertise via Bonjour/mDNS so PAILot app can auto-discover on any shared network
+  hubPort = MQTT_PORT;
+  hubTls = chosen.tls();
+  hubVersion = version ?? "";
+  const adv = { port: MQTT_PORT, tls: hubTls, version: hubVersion, hubId: hostname() };
+  startAdvertising(adv);
+  stopAddressWatch?.();
+  stopAddressWatch = watchAddresses(() => {
+    log("[MQTT] local addresses changed, re-announcing");
+    mqttPublishStatus("ready", hubVersion);
     startAdvertising(adv);
-    stopAddressWatch?.();
-    stopAddressWatch = watchAddresses(() => {
-      log("[MQTT] local addresses changed, re-announcing");
-      mqttPublishStatus("ready", hubVersion);
-      startAdvertising(adv);
-    });
-  };
-  if (bindHost) mqttServer.listen(MQTT_PORT, bindHost, onListening);
-  else mqttServer.listen(MQTT_PORT, onListening);
+  });
 }
 
 /**
- * Stop the MQTT broker and TCP server.
+ * Stop the MQTT broker.
  */
 export function stopMqttBroker(): void {
-  if (loopbackClient) {
-    try { loopbackClient.end(true); } catch { /* ignore */ }
-    loopbackClient = null;
-    loopbackReady = false;
-  }
   stopAddressWatch?.();
   stopAddressWatch = null;
   stopAdvertising();
-  if (broker) {
+  if (backend) {
     // Publish shutting_down before closing
     mqttPublishStatus("shutting_down");
-
-    broker.close(() => {
-      log("[MQTT] broker closed");
-    });
-    broker = null;
-  }
-  if (mqttServer) {
-    mqttServer.close();
-    mqttServer = null;
+    const b = backend;
+    backend = null;
+    // Give the loopback publish a moment to flush before tearing down.
+    b.stop();
   }
 }
 
 /** Returns true if the MQTT broker is running. */
 export function isMqttRunning(): boolean {
-  return broker !== null;
+  return backend !== null;
 }
