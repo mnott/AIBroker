@@ -15,6 +15,8 @@
 import { listSessionMailboxes, type MailboxMessage } from "../core/state.js";
 import { audit } from "./audit.js";
 import { log } from "../core/log.js";
+import { typeWhenInputEmpty } from "./pointer-guard.js";
+import { mailboxPointer, messagePreview } from "./core-handlers.js";
 
 /** How long a message may sit undrained before it is a fault rather than a wait. */
 export const STALE_AFTER_MS = 15 * 60 * 1000;
@@ -24,21 +26,23 @@ const SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 
 let timer: NodeJS.Timeout | undefined;
 
+export interface StaleEntry { sessionId: string; message: MailboxMessage }
+
 /**
  * Report messages that have outlived "queued".
  *
  * Exported for tests and callable directly; `now` is injected so ageing can be
  * exercised without waiting a quarter of an hour.
  */
-export function sweepStaleMailboxes(now: number = Date.now()): MailboxMessage[] {
-  const stale: MailboxMessage[] = [];
+export function sweepStaleMailboxes(now: number = Date.now()): StaleEntry[] {
+  const stale: StaleEntry[] = [];
   for (const { sessionId, messages } of listSessionMailboxes()) {
     for (const m of messages) {
       if (m.staleReported || m.shownAt !== undefined) continue;
       const waited = now - m.timestamp;
       if (waited < STALE_AFTER_MS) continue;
       m.staleReported = true;
-      stale.push(m);
+      stale.push({ sessionId, message: m });
       audit({
         action: "send", actor: `session:${m.from}`, target: sessionId,
         outcome: "stale", body: m.content,
@@ -50,11 +54,47 @@ export function sweepStaleMailboxes(now: number = Date.now()): MailboxMessage[] 
   return stale;
 }
 
+export interface RetypeDeps {
+  /** Type the pointer; default typeWhenInputEmpty (types only at an empty input line). */
+  type?: typeof typeWhenInputEmpty;
+}
+
+/**
+ * Safety net for a lost first wake: re-type the mailbox pointer for each stale
+ * message, once per message, into an idle session (typeWhenInputEmpty types
+ * only when the input line is empty and otherwise leaves the message queued).
+ * Beats are never typed — they are hook-delivered by design.
+ */
+export async function retypeStalePointers(stale: StaleEntry[], deps: RetypeDeps = {}): Promise<number> {
+  const type = deps.type ?? typeWhenInputEmpty;
+  let retyped = 0;
+  for (const { sessionId, message: m } of stale) {
+    if (m.kind === "beat" || m.retyped) continue;
+    try {
+      const r = await type(sessionId, mailboxPointer(m.from, messagePreview(m.content)));
+      if (!r.typed) continue;
+      m.retyped = true;
+      retyped++;
+      audit({
+        action: "send", actor: "mailbox-watch", target: sessionId,
+        outcome: "delivered-late", body: m.content,
+        reason: `stale message re-typed as pointer (ack ${r.ack}) — first wake was lost`,
+      });
+      log(`mailbox-watch: re-typed pointer for undrained message from ${m.from} to ${sessionId}`);
+    } catch (e) {
+      log(`mailbox-watch: re-type failed for ${sessionId} — ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return retyped;
+}
+
 export function startMailboxWatch(): void {
   if (timer) return;
   timer = setInterval(() => {
     try {
-      sweepStaleMailboxes();
+      void retypeStalePointers(sweepStaleMailboxes()).catch((e) => {
+        log(`mailbox-watch: re-type failed — ${e instanceof Error ? e.message : String(e)}`);
+      });
     } catch (e) {
       log(`mailbox-watch: sweep failed — ${e instanceof Error ? e.message : String(e)}`);
     }

@@ -37,9 +37,7 @@ import { stripMarkdown } from "../core/markdown.js";
 import { listPaiProjects, findPaiProject, launchPaiProject } from "./pai-projects.js";
 import { readSessionContent, readAllSessionContent } from "./session-content.js";
 import { paneOpen } from "../adapters/iterm/pane-open.js";
-import { deliverWake, targetHasChannel } from "./deliver.js";
-import { paneHasDialog, BLOCKED_REASON, findTranscript, transcriptSize, confirmTypedDelivery, confirmChannelDelivery } from "./delivery-confirm.js";
-import { readSessionContentAsync } from "./session-content.js";
+import { wakeAndConfirm } from "./deliver.js";
 import { deliveryFor } from "./ingress.js";
 import { isGroupJid, decideTranscribe, subscribeGroup, unsubscribeGroup, listSubscriptions, routeInbound, deliverExternalToOwner, type InboundWhatsApp } from "./whatsapp-external.js";
 import { statusCache, hashContent } from "../core/status-cache.js";
@@ -1673,30 +1671,12 @@ export function registerCoreHandlers(
     }
 
     // Confirm the target actually took it, rather than reporting success for a
-    // write that landed in an input box and scrolled out of attention.
-    //
-    // typeIntoSession() returns whether the WRITE happened. That is not the
-    // same question. A message typed into a busy session sits unsubmitted and
-    // this used to be audited as "delivered" — the sender saw ok:true for a
-    // message that was never read. submitAndConfirm() watches for the one
-    // transition that only happens on submit: the text leaves the input line
-    // and appears above it.
-    // retries = 1, and that is load-bearing. submitAndConfirm defaults to three
-    // attempts because dispatch may be talking to a session that was not ready
-    // and where an earlier attempt never landed at all. Here the session is
-    // live and the text is already sitting in its input box: typing it again is
-    // not a retry, it is a second copy. The first version of this fix used the
-    // default and delivered one message to PAI three times — the exact mirror
-    // of the bug it was fixing, one delivery reported as three instead of three
-    // reported as one. An unconfirmed message is queued in the mailbox, which
-    // is what makes a single attempt safe.
-    //
-    // The input line is checked first (pointer-guard.ts): typing + Enter into a
-    // line the operator is half-way through submits their sentence mid-word. A
-    // held line (or an unreadable pane) types nothing; the deposit above
-    // already made the message recoverable and a retry types the pointer once
-    // the line clears.
-    // A permission dialog is not a prompt: typing there is swallowed. Block.
+    // write that landed in an input box and scrolled out of attention. The
+    // wake + confirm lives in deliver.ts (wakeAndConfirm) and is shared with
+    // mail-ingress, inbound and todoist: channel only when the channel is
+    // proven by a confirmed transcript event, else the typed pointer, then
+    // transcript-growth / drain confirmation with one Enter retry. Screen text
+    // is a guess; "delivered" is only ever the confirmation below.
     // Test seam: shorten the delivery-confirmation waits so tests never burn
     // the 10 s real-time default (CONFIRM_WAIT_MS). Unset in production.
     const confirmTiming = (): { waitMs?: number; pollMs?: number } => {
@@ -1707,86 +1687,20 @@ export function registerCoreHandlers(
         ...(Number.isFinite(p) && p > 0 ? { pollMs: p } : {}),
       };
     };
-    const blockedAtDialog = async () => {
-      const pane = (await readSessionContentAsync(itermSessionId, 60, { fresh: true }).catch(() => null))?.content ?? null;
-      if (pane === null || !paneHasDialog(pane)) return null;
-      const eventId = audit({
-        action: "send", actor: `session:${senderLabel}`, target: resolvedName ?? target,
-        outcome: "queued", body: message, reason: BLOCKED_REASON, meta: { noReply, blocked: true },
-      });
-      noteInbound(resolvedName ?? target, eventId);
-      return {
-        ok: true as const,
-        result: {
-          sent: true, delivered: false, queued: shouldDeposit, blocked: true,
-          sessionId: itermSessionId, name: resolvedName,
-          note: `${BLOCKED_REASON}. It is in the session's mailbox and readable with aibroker_receive.`,
-        },
-      };
-    };
-    if (!targetHasChannel(itermSessionId)) {
-      const blocked = await blockedAtDialog();
-      if (blocked) return blocked;
-    }
-    const claudeId = claudeSessionOfId(itermSessionId);
-    const transcript = claudeId ? findTranscript(claudeId) : null;
-    const transcriptOffset = transcript ? transcriptSize(transcript) : 0;
-    const keysForMailbox = mailboxKeys(itermSessionId, claudeId);
-    const wakeOpts = {
+    const { sendEnterKey } = await import("../transport/sync-facade.js");
+    const wc = await wakeAndConfirm(itermSessionId, prefixedMessage, {
+      deposit: shouldDeposit,
       multi: shouldDeposit ? (n: number) => (noReply ? beatPointer(`${n} messages`) : mailboxPointer(senderLabel, `${n} messages`)) : undefined,
-    };
-    let guarded = await deliverWake(itermSessionId, prefixedMessage, wakeOpts);
-    let channelFallback = false;
-    if (guarded.via === "channel") {
-      // A channel event is dropped silently when the session's channel gate is
-      // off. Delivered via channel only when the transcript shows it landed.
-      const seen = await confirmChannelDelivery(prefixedMessage, {
-        transcript, offset: transcriptOffset,
-        mailboxSize: shouldDeposit ? () => peekSessionMailbox(keysForMailbox).length : null,
-        hadMailbox: shouldDeposit,
-        enter: async () => undefined,
-        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-        now: () => Date.now(),
-        ...confirmTiming(),
-      });
-      if (seen) {
-        const eventId = audit({
-          action: "send", actor: `session:${senderLabel}`, target: resolvedName ?? target,
-          outcome: "delivered", body: message, reason: "via channel (seen in transcript)", meta: { noReply },
-        });
-        noteInbound(resolvedName ?? target, eventId);
-        return {
-          ok: true,
-          result: { sent: true, delivered: true, queued: true, via: "channel", sessionId: itermSessionId, name: resolvedName },
-        };
-      }
-      // Not confirmed: type the pointer, once.
-      channelFallback = true;
-      const blocked = await blockedAtDialog();
-      if (blocked) return blocked;
-      guarded = await deliverWake(itermSessionId, prefixedMessage, { ...wakeOpts, skipChannel: true });
-    }
-    let ack = guarded.typed ? guarded.ack : "held";
-    // Screen text is a guess. Delivered only when the transcript gained the
-    // pointer or the mailbox was drained; one Enter retry otherwise.
-    if (guarded.typed && ack === "ok") {
-      const { sendEnterKey } = await import("../transport/sync-facade.js");
-      const c = await confirmTypedDelivery(prefixedMessage, {
-        transcript, offset: transcriptOffset,
-        mailboxSize: shouldDeposit ? () => peekSessionMailbox(keysForMailbox).length : null,
-        hadMailbox: shouldDeposit,
-        enter: () => sendEnterKey(itermSessionId),
-        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-        now: () => Date.now(),
-        ...confirmTiming(),
-      });
-      if (!c.delivered) ack = "no-ack";
-    }
+      enter: () => sendEnterKey(itermSessionId),
+      ...confirmTiming(),
+    });
 
-    if (ack === "ok") {
+    if (wc.delivered) {
       const eventId = audit({
         action: "send", actor: `session:${senderLabel}`, target: resolvedName ?? target,
-        outcome: "delivered", body: message, meta: { noReply },
+        outcome: "delivered", body: message,
+        reason: wc.via === "channel" ? "via channel (seen in transcript)" : undefined,
+        meta: { noReply },
       });
       // The recipient's next outgoing action can now be attributed to this one,
       // which is what turns isolated events into a traceable chain.
@@ -1794,8 +1708,9 @@ export function registerCoreHandlers(
       return {
         ok: true,
         result: {
-          sent: true, delivered: true, queued: shouldDeposit, via: "typed", ...(channelFallback ? { channelFallback: true } : {}), sessionId: itermSessionId, name: resolvedName,
-          ...(guarded.typed && guarded.how ? { note: guarded.how } : {}),
+          sent: true, delivered: true, queued: shouldDeposit, via: wc.via,
+          ...(wc.channelFallback ? { channelFallback: true } : {}),
+          sessionId: itermSessionId, name: resolvedName,
         },
       };
     }
@@ -1803,22 +1718,19 @@ export function registerCoreHandlers(
     // Not delivered — but not lost either. Say which, in both the audit and the
     // result, because "queued" and "delivered" are different promises and the
     // caller is entitled to know which one it got.
-    const reason = !guarded.typed
-      ? (guarded.via === "typed" && !guarded.typed ? guarded.reason : "unconfirmed")
-      : ack === "unreadable"
-      ? "could not read the target terminal, so submission could not be confirmed"
-      : "typed, but the pointer did not reach the target's transcript (and the mailbox was not drained) within the wait, even after one Enter retry — the target may be mid-task";
+    const reason = wc.reason;
     const eventId = audit({
       action: "send", actor: `session:${senderLabel}`, target: resolvedName ?? target,
-      outcome: "queued", body: message, reason, meta: { noReply },
+      outcome: "queued", body: message, reason, meta: { noReply, ...(wc.blocked ? { blocked: true } : {}) },
     });
     noteInbound(resolvedName ?? target, eventId);
     return {
       ok: true,
       result: {
-        sent: true, delivered: false, queued: shouldDeposit,
+        sent: true, delivered: false, queued: wc.queued,
+        ...(wc.blocked ? { blocked: true } : {}),
         sessionId: itermSessionId, name: resolvedName,
-        note: shouldDeposit
+        note: wc.queued
           ? `${reason}. It is in the session's mailbox and readable with aibroker_receive.`
           : `${reason}. `,
       },

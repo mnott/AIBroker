@@ -833,8 +833,8 @@ test("channel_poll registers a subscriber, returns unshown messages, ack hides t
   assert.equal(hasLiveChannel(id), false);
 });
 
-test("send_to_session to a channel-live target types nothing and reports via channel", () => withStubLock(async () => {
-  const { registerChannelSubscriber: reg, peekSessionMailbox, rememberIdSession } = await import("../src/core/state.js");
+test("send_to_session to a proven-channel target types nothing and reports via channel", () => withStubLock(async () => {
+  const { registerChannelSubscriber: reg, peekSessionMailbox, rememberIdSession, markChannelProven } = await import("../src/core/state.js");
   const { appendFileSync, mkdirSync, writeFileSync } = await import("node:fs");
   setPersistentSessionName("session-live-1", "AIBroker");
   invalidateSnapshotCache();
@@ -866,6 +866,9 @@ test("send_to_session to a channel-live target types nothing and reports via cha
   process.env.AIBROKER_CONFIRM_POLL_MS = "50";
   try {
     reg("session-live-1");
+    // A live poll alone is not enough: the channel is trusted only once proven
+    // by a confirmed channel event in the transcript (router sessions gate it off).
+    markChannelProven(claudeId);
     const handlers = registerAndCapture();
     const send = handlers.get("send_to_session")!;
     const p = send(req({ params: { target: "AIBroker", message: "via chan" } }));
@@ -893,7 +896,7 @@ test("send_to_session to a channel-live target types nothing and reports via cha
 }));
 
 test("send_to_session to a channel-live target that never confirms falls back to typing, not via channel", () => withStubLock(async () => {
-  const { registerChannelSubscriber: reg, peekSessionMailbox, drainSessionMailbox } = await import("../src/core/state.js");
+  const { registerChannelSubscriber: reg, peekSessionMailbox, drainSessionMailbox, rememberIdSession, markChannelProven } = await import("../src/core/state.js");
   setPersistentSessionName("session-live-2", "AIBroker2");
   invalidateSnapshotCache();
   await dropFacadeMemo();
@@ -935,6 +938,11 @@ test("send_to_session to a channel-live target that never confirms falls back to
   process.env.AIBROKER_CONFIRM_POLL_MS = "50";
   try {
     reg("session-live-2");
+    // Proven channel (a confirmed event was seen before) whose next emit goes
+    // unconfirmed: the channel wait must expire, the proof clear, and the typed
+    // fallback take over — the assertions below are the fallback's.
+    rememberIdSession("session-live-2", "99999999-2222-3333-4444-555555555555");
+    markChannelProven("99999999-2222-3333-4444-555555555555");
     const handlers = registerAndCapture();
     const r = await handlers.get("send_to_session")!(req({ params: { target: "AIBroker2", message: "unconfirmed chan" } }));
     assert.equal(r.ok, true, JSON.stringify(r));
