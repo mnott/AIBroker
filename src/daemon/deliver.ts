@@ -19,6 +19,8 @@ export interface WakeOpts {
   /** Test seams. */
   typer?: typeof typeWhenInputEmpty;
   now?: number;
+  /** Skip the channel branch (channel emit was unconfirmed): type the pointer. */
+  skipChannel?: boolean;
 }
 
 export function channelKeys(targetId: string): string[] {
@@ -31,7 +33,7 @@ export function targetHasChannel(targetId: string, now?: number): boolean {
 }
 
 export async function deliverWake(targetId: string, pointerText: string, opts: WakeOpts = {}): Promise<WakeResult> {
-  if (targetHasChannel(targetId, opts.now)) return { typed: false, via: "channel" };
+  if (!opts.skipChannel && targetHasChannel(targetId, opts.now)) return { typed: false, via: "channel" };
   const typer = opts.typer ?? typeWhenInputEmpty;
   const r = await typer(targetId, pointerText, opts.multi ? { multi: opts.multi } : {});
   return { ...r, via: "typed" };
