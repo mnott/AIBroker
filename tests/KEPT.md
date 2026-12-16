@@ -71,3 +71,4 @@ Tests are governed: a test file stays only with evidence. (a) a real product bug
 | test/pane-open.test.ts | a | pane_open verb: fake osascript runner covers split args, tab, uuid strip, error surfacing, validation |
 | test/mcp-channel.test.ts | a | unit tests for mcp channel push module (pure functions, fake deps) |
 | test/activity.test.ts | a | activity feed append/route/no-push: rotation+filter, activity IPC appends and forwards silent/direct to PAILot, silent broadcastText skips APNs |
+| test/mqtt-backend-contract.test.ts | c | PAILot app wire contract (MQTT over TLS, user pailot, QoS1, retained status, inbound routing) must hold identically on the aedes and nats backends |
