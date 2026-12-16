@@ -38,7 +38,7 @@ import { listPaiProjects, findPaiProject, launchPaiProject } from "./pai-project
 import { readSessionContent, readAllSessionContent } from "./session-content.js";
 import { paneOpen } from "../adapters/iterm/pane-open.js";
 import { deliverWake, targetHasChannel } from "./deliver.js";
-import { paneHasDialog, BLOCKED_REASON, findTranscript, transcriptSize, confirmTypedDelivery } from "./delivery-confirm.js";
+import { paneHasDialog, BLOCKED_REASON, findTranscript, transcriptSize, confirmTypedDelivery, confirmChannelDelivery } from "./delivery-confirm.js";
 import { readSessionContentAsync } from "./session-content.js";
 import { deliveryFor } from "./ingress.js";
 import { isGroupJid, decideTranscribe, subscribeGroup, unsubscribeGroup, listSubscriptions, routeInbound, deliverExternalToOwner, type InboundWhatsApp } from "./whatsapp-external.js";
@@ -1697,42 +1697,74 @@ export function registerCoreHandlers(
     // already made the message recoverable and a retry types the pointer once
     // the line clears.
     // A permission dialog is not a prompt: typing there is swallowed. Block.
-    if (!targetHasChannel(itermSessionId)) {
+    // Test seam: shorten the delivery-confirmation waits so tests never burn
+    // the 10 s real-time default (CONFIRM_WAIT_MS). Unset in production.
+    const confirmTiming = (): { waitMs?: number; pollMs?: number } => {
+      const w = Number(process.env.AIBROKER_CONFIRM_WAIT_MS);
+      const p = Number(process.env.AIBROKER_CONFIRM_POLL_MS);
+      return {
+        ...(Number.isFinite(w) && w > 0 ? { waitMs: w } : {}),
+        ...(Number.isFinite(p) && p > 0 ? { pollMs: p } : {}),
+      };
+    };
+    const blockedAtDialog = async () => {
       const pane = (await readSessionContentAsync(itermSessionId, 60, { fresh: true }).catch(() => null))?.content ?? null;
-      if (pane !== null && paneHasDialog(pane)) {
-        const eventId = audit({
-          action: "send", actor: `session:${senderLabel}`, target: resolvedName ?? target,
-          outcome: "queued", body: message, reason: BLOCKED_REASON, meta: { noReply, blocked: true },
-        });
-        noteInbound(resolvedName ?? target, eventId);
-        return {
-          ok: true,
-          result: {
-            sent: true, delivered: false, queued: shouldDeposit, blocked: true,
-            sessionId: itermSessionId, name: resolvedName,
-            note: `${BLOCKED_REASON}. It is in the session's mailbox and readable with aibroker_receive.`,
-          },
-        };
-      }
+      if (pane === null || !paneHasDialog(pane)) return null;
+      const eventId = audit({
+        action: "send", actor: `session:${senderLabel}`, target: resolvedName ?? target,
+        outcome: "queued", body: message, reason: BLOCKED_REASON, meta: { noReply, blocked: true },
+      });
+      noteInbound(resolvedName ?? target, eventId);
+      return {
+        ok: true as const,
+        result: {
+          sent: true, delivered: false, queued: shouldDeposit, blocked: true,
+          sessionId: itermSessionId, name: resolvedName,
+          note: `${BLOCKED_REASON}. It is in the session's mailbox and readable with aibroker_receive.`,
+        },
+      };
+    };
+    if (!targetHasChannel(itermSessionId)) {
+      const blocked = await blockedAtDialog();
+      if (blocked) return blocked;
     }
     const claudeId = claudeSessionOfId(itermSessionId);
     const transcript = claudeId ? findTranscript(claudeId) : null;
     const transcriptOffset = transcript ? transcriptSize(transcript) : 0;
     const keysForMailbox = mailboxKeys(itermSessionId, claudeId);
-    const guarded = await deliverWake(itermSessionId, prefixedMessage, {
-      multi: shouldDeposit ? (n) => (noReply ? beatPointer(`${n} messages`) : mailboxPointer(senderLabel, `${n} messages`)) : undefined,
-    });
+    const wakeOpts = {
+      multi: shouldDeposit ? (n: number) => (noReply ? beatPointer(`${n} messages`) : mailboxPointer(senderLabel, `${n} messages`)) : undefined,
+    };
+    let guarded = await deliverWake(itermSessionId, prefixedMessage, wakeOpts);
+    let channelFallback = false;
     if (guarded.via === "channel") {
-      // The session's MCP server reads the mailbox and emits a channel event.
-      const eventId = audit({
-        action: "send", actor: `session:${senderLabel}`, target: resolvedName ?? target,
-        outcome: "delivered", body: message, reason: "via channel", meta: { noReply },
+      // A channel event is dropped silently when the session's channel gate is
+      // off. Delivered via channel only when the transcript shows it landed.
+      const seen = await confirmChannelDelivery(prefixedMessage, {
+        transcript, offset: transcriptOffset,
+        mailboxSize: shouldDeposit ? () => peekSessionMailbox(keysForMailbox).length : null,
+        hadMailbox: shouldDeposit,
+        enter: async () => undefined,
+        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+        now: () => Date.now(),
+        ...confirmTiming(),
       });
-      noteInbound(resolvedName ?? target, eventId);
-      return {
-        ok: true,
-        result: { sent: true, delivered: true, queued: true, via: "channel", sessionId: itermSessionId, name: resolvedName },
-      };
+      if (seen) {
+        const eventId = audit({
+          action: "send", actor: `session:${senderLabel}`, target: resolvedName ?? target,
+          outcome: "delivered", body: message, reason: "via channel (seen in transcript)", meta: { noReply },
+        });
+        noteInbound(resolvedName ?? target, eventId);
+        return {
+          ok: true,
+          result: { sent: true, delivered: true, queued: true, via: "channel", sessionId: itermSessionId, name: resolvedName },
+        };
+      }
+      // Not confirmed: type the pointer, once.
+      channelFallback = true;
+      const blocked = await blockedAtDialog();
+      if (blocked) return blocked;
+      guarded = await deliverWake(itermSessionId, prefixedMessage, { ...wakeOpts, skipChannel: true });
     }
     let ack = guarded.typed ? guarded.ack : "held";
     // Screen text is a guess. Delivered only when the transcript gained the
@@ -1746,6 +1778,7 @@ export function registerCoreHandlers(
         enter: () => sendEnterKey(itermSessionId),
         sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
         now: () => Date.now(),
+        ...confirmTiming(),
       });
       if (!c.delivered) ack = "no-ack";
     }
@@ -1761,7 +1794,7 @@ export function registerCoreHandlers(
       return {
         ok: true,
         result: {
-          sent: true, delivered: true, queued: shouldDeposit, sessionId: itermSessionId, name: resolvedName,
+          sent: true, delivered: true, queued: shouldDeposit, via: "typed", ...(channelFallback ? { channelFallback: true } : {}), sessionId: itermSessionId, name: resolvedName,
           ...(guarded.typed && guarded.how ? { note: guarded.how } : {}),
         },
       };
@@ -1771,7 +1804,7 @@ export function registerCoreHandlers(
     // result, because "queued" and "delivered" are different promises and the
     // caller is entitled to know which one it got.
     const reason = !guarded.typed
-      ? guarded.reason
+      ? (guarded.via === "typed" && !guarded.typed ? guarded.reason : "unconfirmed")
       : ack === "unreadable"
       ? "could not read the target terminal, so submission could not be confirmed"
       : "typed, but the pointer did not reach the target's transcript (and the mailbox was not drained) within the wait, even after one Enter retry — the target may be mid-task";

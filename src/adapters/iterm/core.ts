@@ -367,7 +367,9 @@ async function writeToSession(sessionId: string, textJs: string): Promise<boolea
     `          aSession.write({ text: ${textJs}, newline: false });\n          return "ok";`,
     '"not_found"',
   );
-  return (await runItermJxa(body)) === "ok";
+  // Through _internal, like every other external primitive: a direct call binds
+  // the original function once at load and silently ignores a test swap.
+  return (await _internal.runItermJxa(body)) === "ok";
 }
 
 export async function sendKeystrokeToSession(sessionId: string, asciiCode: number): Promise<boolean> {
