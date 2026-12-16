@@ -37,7 +37,9 @@ import { stripMarkdown } from "../core/markdown.js";
 import { listPaiProjects, findPaiProject, launchPaiProject } from "./pai-projects.js";
 import { readSessionContent, readAllSessionContent } from "./session-content.js";
 import { paneOpen } from "../adapters/iterm/pane-open.js";
-import { deliverWake } from "./deliver.js";
+import { deliverWake, targetHasChannel } from "./deliver.js";
+import { paneHasDialog, BLOCKED_REASON, findTranscript, transcriptSize, confirmTypedDelivery } from "./delivery-confirm.js";
+import { readSessionContentAsync } from "./session-content.js";
 import { deliveryFor } from "./ingress.js";
 import { isGroupJid, decideTranscribe, subscribeGroup, unsubscribeGroup, listSubscriptions, routeInbound, deliverExternalToOwner, type InboundWhatsApp } from "./whatsapp-external.js";
 import { statusCache, hashContent } from "../core/status-cache.js";
@@ -1694,6 +1696,29 @@ export function registerCoreHandlers(
     // held line (or an unreadable pane) types nothing; the deposit above
     // already made the message recoverable and a retry types the pointer once
     // the line clears.
+    // A permission dialog is not a prompt: typing there is swallowed. Block.
+    if (!targetHasChannel(itermSessionId)) {
+      const pane = (await readSessionContentAsync(itermSessionId, 60, { fresh: true }).catch(() => null))?.content ?? null;
+      if (pane !== null && paneHasDialog(pane)) {
+        const eventId = audit({
+          action: "send", actor: `session:${senderLabel}`, target: resolvedName ?? target,
+          outcome: "queued", body: message, reason: BLOCKED_REASON, meta: { noReply, blocked: true },
+        });
+        noteInbound(resolvedName ?? target, eventId);
+        return {
+          ok: true,
+          result: {
+            sent: true, delivered: false, queued: shouldDeposit, blocked: true,
+            sessionId: itermSessionId, name: resolvedName,
+            note: `${BLOCKED_REASON}. It is in the session's mailbox and readable with aibroker_receive.`,
+          },
+        };
+      }
+    }
+    const claudeId = claudeSessionOfId(itermSessionId);
+    const transcript = claudeId ? findTranscript(claudeId) : null;
+    const transcriptOffset = transcript ? transcriptSize(transcript) : 0;
+    const keysForMailbox = mailboxKeys(itermSessionId, claudeId);
     const guarded = await deliverWake(itermSessionId, prefixedMessage, {
       multi: shouldDeposit ? (n) => (noReply ? beatPointer(`${n} messages`) : mailboxPointer(senderLabel, `${n} messages`)) : undefined,
     });
@@ -1709,7 +1734,21 @@ export function registerCoreHandlers(
         result: { sent: true, delivered: true, queued: true, via: "channel", sessionId: itermSessionId, name: resolvedName },
       };
     }
-    const ack = guarded.typed ? guarded.ack : "held";
+    let ack = guarded.typed ? guarded.ack : "held";
+    // Screen text is a guess. Delivered only when the transcript gained the
+    // pointer or the mailbox was drained; one Enter retry otherwise.
+    if (guarded.typed && ack === "ok") {
+      const { sendEnterKey } = await import("../transport/sync-facade.js");
+      const c = await confirmTypedDelivery(prefixedMessage, {
+        transcript, offset: transcriptOffset,
+        mailboxSize: shouldDeposit ? () => peekSessionMailbox(keysForMailbox).length : null,
+        hadMailbox: shouldDeposit,
+        enter: () => sendEnterKey(itermSessionId),
+        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+        now: () => Date.now(),
+      });
+      if (!c.delivered) ack = "no-ack";
+    }
 
     if (ack === "ok") {
       const eventId = audit({
@@ -1735,7 +1774,7 @@ export function registerCoreHandlers(
       ? guarded.reason
       : ack === "unreadable"
       ? "could not read the target terminal, so submission could not be confirmed"
-      : "typed but never observed leaving the input box — the target may be mid-task";
+      : "typed, but the pointer did not reach the target's transcript (and the mailbox was not drained) within the wait, even after one Enter retry — the target may be mid-task";
     const eventId = audit({
       action: "send", actor: `session:${senderLabel}`, target: resolvedName ?? target,
       outcome: "queued", body: message, reason, meta: { noReply },
