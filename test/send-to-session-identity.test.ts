@@ -811,6 +811,8 @@ test("channel_poll registers a subscriber, returns unshown messages, ack hides t
   const { depositToSessionMailbox: dep, hasLiveChannel, CHANNEL_TTL_MS, channelText } = await import("../src/core/state.js");
   const handlers = registerAndCapture();
   const id = "chan-sess-1";
+  // A live channel_poll alone does NOT make the channel live: the session must
+  // also be proven (a channel event confirmed in its transcript).
   dep(id, "PAI", "hello chan");
   assert.equal(hasLiveChannel(id), false);
   const poll = await handlers.get("channel_poll")!(req({ method: "channel_poll", params: { sessionId: id } }));
@@ -823,7 +825,10 @@ test("channel_poll registers a subscriber, returns unshown messages, ack hides t
   // not marked by the poll itself
   const again = await handlers.get("channel_poll")!(req({ method: "channel_poll", params: { sessionId: id } }));
   assert.equal((again as any).result.messages.length, 1);
-  assert.equal(((await handlers.get("channel_live")!(req({ params: { sessionId: id } }))) as any).result.live, true);
+  const liveUnproven = ((await handlers.get("channel_live")!(req({ params: { sessionId: id } }))) as any).result;
+  assert.equal(liveUnproven.live, false, "a fresh MCP poll without proof is not live");
+  assert.equal(liveUnproven.mcpSeen, true);
+  assert.equal(liveUnproven.proven, false);
   await handlers.get("session_mailbox_ack")!(req({ params: { sessionId: id, count: 1 } }));
   const after = await handlers.get("channel_poll")!(req({ params: { sessionId: id } }));
   assert.equal((after as any).result.messages.length, 0);
@@ -831,6 +836,27 @@ test("channel_poll registers a subscriber, returns unshown messages, ack hides t
   assert.equal((peek as any).result.messages.length, 0);
   await handlers.get("channel_unsubscribe")!(req({ params: { sessionId: id } }));
   assert.equal(hasLiveChannel(id), false);
+});
+
+test("channel_live: live only when the channel is proven for the session's Claude id", async () => {
+  const { depositToSessionMailbox: dep, markChannelProven, rememberIdSession } = await import("../src/core/state.js");
+  const handlers = registerAndCapture();
+  const id = "chan-prove-1";
+  const claudeId = "abcdef12-3456-7890-abcd-ef1234567890";
+  rememberIdSession(id, claudeId);
+  dep(id, "PAI", "prove me");
+  await handlers.get("channel_poll")!(req({ method: "channel_poll", params: { sessionId: id } }));
+  // MCP server pinged, but no channel event was ever confirmed in the transcript.
+  const unproven = ((await handlers.get("channel_live")!(req({ params: { sessionId: id } }))) as any).result;
+  assert.deepEqual(unproven, { live: false, proven: false, mcpSeen: true });
+  // Now proven: the same live poll answers live.
+  markChannelProven(claudeId);
+  const proven = ((await handlers.get("channel_live")!(req({ params: { sessionId: id } }))) as any).result;
+  assert.deepEqual(proven, { live: true, proven: true, mcpSeen: true });
+  await handlers.get("channel_unsubscribe")!(req({ params: { sessionId: id } }));
+  // Unsubscribed: the poll is gone, so mcpSeen lapses even with proof kept.
+  const gone = ((await handlers.get("channel_live")!(req({ params: { sessionId: id } }))) as any).result;
+  assert.deepEqual(gone, { live: false, proven: true, mcpSeen: false });
 });
 
 test("send_to_session to a proven-channel target types nothing and reports via channel", () => withStubLock(async () => {

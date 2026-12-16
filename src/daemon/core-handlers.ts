@@ -31,7 +31,7 @@ import { broadcastStatus, broadcastVoice, broadcastImage, broadcastText, handleM
 import { mqttRequestDebugState } from "../adapters/pailot/mqtt-broker.js";
 import { WatcherClient, UNKNOWN_SESSION_ID } from "../ipc/client.js";
 import { saveVoiceConfig, setSessionProject, setPersistentSessionName, getPersistentSessionName, getAllPersistentSessionNames, removePersistentSessionName, lookupPersistentName } from "../core/persistence.js";
-import { voiceConfig, setVoiceConfig, activeItermSessionId, lastRoutedSessionId, getAibpBridge, depositToSessionMailbox, drainSessionMailbox, markMailboxShown, peekSessionMailbox, setAttachAlias, hasAttachAlias, mailboxKeys, rememberIdSession, claudeSessionOfId, registerMailboxWaiter, hasActiveWaiter, activeWaiters, registerChannelSubscriber, hasLiveChannel, dropChannelSubscriber } from "../core/state.js";
+import { voiceConfig, setVoiceConfig, activeItermSessionId, lastRoutedSessionId, getAibpBridge, depositToSessionMailbox, drainSessionMailbox, markMailboxShown, peekSessionMailbox, setAttachAlias, hasAttachAlias, mailboxKeys, rememberIdSession, claudeSessionOfId, registerMailboxWaiter, hasActiveWaiter, activeWaiters, registerChannelSubscriber, hasLiveChannel, dropChannelSubscriber, isChannelProven } from "../core/state.js";
 import { splitIntoChunks } from "../adapters/kokoro/media.js";
 import { stripMarkdown } from "../core/markdown.js";
 import { listPaiProjects, findPaiProject, launchPaiProject } from "./pai-projects.js";
@@ -1924,9 +1924,24 @@ export function registerCoreHandlers(
     return { ok: true, result: { messages: peekSessionMailbox(keys), sessionId: itermSessionId } };
   });
 
+  /**
+   * "live" answers whether the session actually receives channel events — which
+   * is NOT the same as its MCP server having pinged channel_poll recently. A
+   * live poll proves the server runs, not that Claude Code shows the events
+   * (every router-backed session has the channel gate off; measured 2026-12-16:
+   * zero channel events in the newest transcripts). So live additionally
+   * requires the channel to be PROVEN for the session's Claude id — the same
+   * gate deliverWake uses. mcpSeen reports the raw poll freshness so callers
+   * can tell "server gone" from "server runs but events unconfirmed".
+   */
   server.on("channel_live", async (req) => {
-    if (!hasMailboxIdentity(req)) return { ok: true, result: { live: false } };
-    return { ok: true, result: { live: hasLiveChannel(await mailboxKeysFor(req, mailboxSessionId(req))) } };
+    if (!hasMailboxIdentity(req)) return { ok: true, result: { live: false, proven: false, mcpSeen: false } };
+    const id = mailboxSessionId(req);
+    const { claudeSessionId: explicit } = req.params as { claudeSessionId?: string };
+    const keys = await mailboxKeysFor(req, id);
+    const mcpSeen = hasLiveChannel(keys);
+    const proven = isChannelProven(req.claudeSessionId ?? explicit ?? (id ? claudeSessionOfId(id) : undefined));
+    return { ok: true, result: { live: mcpSeen && proven, proven, mcpSeen } };
   });
 
   server.on("channel_unsubscribe", async (req) => {
