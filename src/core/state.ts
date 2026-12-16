@@ -146,6 +146,11 @@ export interface MailboxMessage {
    */
   staleReported?: boolean;
   /**
+   * Set once mailbox-watch has re-typed a pointer for this message (its first
+   * wake was lost). The re-type happens once per message, never every sweep.
+   */
+  retyped?: boolean;
+  /**
    * Unix ms the drain-mailbox hook emitted this message. The hook's output does
    * not always reach the model (a message typed mid-turn lost its body live on
    * 2026-10-10), so the hook marks instead of deleting: aibroker_receive still
@@ -349,6 +354,29 @@ export function hasLiveChannel(ids: string | string[] | undefined, now: number =
 
 export function dropChannelSubscriber(ids: string | string[]): void {
   for (const id of asKeys(ids)) channelSeen.delete(id);
+}
+
+// ── Proven channels ──
+// A live channel_poll proves the session's MCP server RUNS — not that Claude
+// Code shows its channel events. Every router-backed session (ANTHROPIC_BASE_URL
+// pointed at the PAI router) gets the channel gate turned off, and a channel
+// event dropped by the gate leaves no trace anywhere (measured 2026-12-16: zero
+// `<channel source=` hits across the 60 newest transcripts). So the channel is
+// trusted only once a channel event emitted to a session was seen in its
+// transcript; that proof is per Claude session uuid and is cleared whenever a
+// later channel emit goes unconfirmed.
+const channelProven = new Map<string, number>();
+
+export function markChannelProven(claudeSessionId: string | undefined, now: number = Date.now()): void {
+  if (claudeSessionId) channelProven.set(claudeSessionId, now);
+}
+
+export function isChannelProven(claudeSessionId: string | undefined): boolean {
+  return !!claudeSessionId && channelProven.has(claudeSessionId);
+}
+
+export function clearChannelProven(claudeSessionId: string | undefined): void {
+  if (claudeSessionId) channelProven.delete(claudeSessionId);
 }
 
 /** Per-message text, identical to what hooks/drain-mailbox.mjs prints. */

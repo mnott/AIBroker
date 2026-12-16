@@ -883,15 +883,17 @@ async function attemptMessageDelivery(route: InboundRoute, body: string): Promis
   if (deliveryFor("inbound", hasActiveWaiter(mailboxKeys(target.id, claudeSessionOfId(target.id)))) === "mailboxOnly") {
     return { ok: true, detail: `queued in ${target.name}'s mailbox (nothing typed)` };
   }
-  const { deliverWake } = await import("./deliver.js");
-  const guarded = await deliverWake(target.id, inboundPointer(route.name));
-  if (guarded.via === "channel") return { ok: true, detail: `delivered to ${target.name} via channel` };
-  const ack = guarded.typed ? guarded.ack : guarded.reason;
+  // Shared wake + confirm path (deliver.ts): "delivered" only when the target's
+  // transcript gained the pointer or the mailbox drained — the write landing is
+  // not delivery. Channel only when the channel is proven by a confirmed event.
+  const { wakeAndConfirm } = await import("./deliver.js");
+  const wc = await wakeAndConfirm(target.id, inboundPointer(route.name), { deposit: true });
+  if (wc.delivered) {
+    return { ok: true, detail: `delivered to ${target.name}${wc.via === "channel" ? " via channel" : ""}` };
+  }
   return {
     ok: true,
-    detail: ack === "ok"
-      ? `delivered to ${target.name}`
-      : `queued in ${target.name}'s mailbox (typing not confirmed: ${ack})`,
+    detail: `queued in ${target.name}'s mailbox (not confirmed: ${wc.reason})`,
   };
 }
 
