@@ -859,9 +859,7 @@ server.tool(
       const r = await hub.call_raw("send_to_session", { target, message, ...(mode ? { mode } : {}), ...(mailboxOnly ? { mailboxOnly: true } : {}) }) as any;
       const name = r.name ?? target;
       if (r.blocked) return ok(`Blocked for session "${name}" — ${r.note ?? "it shows a permission dialog; nothing was typed, the message is in its mailbox."}`);
-      if (r.delivered) return ok(r.via === "channel"
-        ? `Delivered to session "${name}" via channel (seen in transcript).`
-        : `Delivered to session "${name}" — typed pointer confirmed in transcript${r.channelFallback ? " (channel not live, fell back to typing)" : ""}.`);
+      if (r.delivered) return ok(`Delivered to session "${name}" — typed pointer observed submitted.`);
       if (r.queued) return ok(`Queued for session "${name}" — ${r.note ?? "not confirmed delivered; it is in the mailbox."}`);
       return ok(`Sent to session "${name}", but not confirmed and not queued — ${r.note ?? "no mailbox fallback (noReply)."}`);
     } catch (e) { return err(e); }

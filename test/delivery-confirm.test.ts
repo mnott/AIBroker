@@ -56,26 +56,3 @@ test("permission dialog is not a prompt; idle prompt is", () => {
   assert.equal(paneHasDialog(dlg), true);
   assert.equal(paneHasDialog(`output\n${"─".repeat(30)}\n❯ \n${"─".repeat(30)}\n`), false);
 });
-
-test("channel: transcript gains a channel turn -> confirmed", async () => {
-  const { confirmChannelDelivery } = await import("../src/daemon/delivery-confirm.js");
-  const s = setup();
-  const d = { ...s.mk(), mailboxSize: () => 1 };
-  appendFileSync(s.file, userLine('<channel source="aibroker">other text</channel>'));
-  assert.equal(await confirmChannelDelivery(POINTER, d), true);
-  assert.equal(s.enters(), 0);
-});
-
-test("channel: nothing in transcript, mailbox undrained -> unconfirmed (caller falls back to typing)", async () => {
-  const { confirmChannelDelivery } = await import("../src/daemon/delivery-confirm.js");
-  const s = setup();
-  assert.equal(await confirmChannelDelivery(POINTER, s.mk()), false);
-  assert.equal(s.enters(), 0);
-});
-
-test("deliverWake skipChannel types instead of channel", async () => {
-  const { deliverWake } = await import("../src/daemon/deliver.js");
-  const typer = (async () => ({ typed: true, ack: "ok" })) as any;
-  const r = await deliverWake("x", "p", { skipChannel: true, typer });
-  assert.equal(r.via, "typed");
-});

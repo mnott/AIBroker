@@ -111,19 +111,3 @@ export async function confirmTypedDelivery(pointer: string, d: ConfirmDeps): Pro
   if (await waitFor(d, needle)) return { delivered: true, retried: true };
   return { delivered: false, retried: true };
 }
-
-/** Marker a channel event leaves in the transcript's user turn. */
-export const CHANNEL_MARKER = '<channel source="aibroker"';
-
-/** Confirm a channel event landed: transcript gained the pointer or a channel turn, or the mailbox drained. No Enter retry. */
-export async function confirmChannelDelivery(pointer: string, d: ConfirmDeps): Promise<boolean> {
-  const needle = pointerNeedle(pointer);
-  const end = d.now() + (d.waitMs ?? CONFIRM_WAIT_MS);
-  for (;;) {
-    if (d.transcript && (transcriptGainedPointer(d.transcript, d.offset, needle)
-      || transcriptGainedPointer(d.transcript, d.offset, CHANNEL_MARKER))) return true;
-    if (d.hadMailbox && d.mailboxSize && d.mailboxSize() === 0) return true;
-    if (d.now() >= end) return false;
-    await d.sleep(d.pollMs ?? CONFIRM_POLL_MS);
-  }
-}
