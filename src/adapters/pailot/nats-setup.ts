@@ -14,6 +14,7 @@ import { writePrivate } from "../../core/private-file.js";
 import { loadEnvFile } from "../../core/env.js";
 import { ensureTlsCert, tlsPaths } from "./mqtt-tls.js";
 import { natsPorts } from "./mqtt-backend-nats.js";
+import { loadPailotBroker } from "./mqtt-broker.js";
 
 export const NATS_LABEL = "com.aibroker.nats";
 
@@ -117,9 +118,12 @@ export interface NatsPlistOpts {
   natsServer: string;
   confPath: string;
   logDir: string;
+  /** Start at login and keep alive; only when pailot.broker is "nats". */
+  autostart?: boolean;
 }
 
 export function renderNatsPlist(o: NatsPlistOpts): string {
+  const on = o.autostart ? "<true/>" : "<false/>";
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -131,8 +135,8 @@ export function renderNatsPlist(o: NatsPlistOpts): string {
         <string>-c</string>
         <string>${xmlEscape(o.confPath)}</string>
     </array>
-    <key>RunAtLoad</key><true/>
-    <key>KeepAlive</key><true/>
+    <key>RunAtLoad</key>${on}
+    <key>KeepAlive</key>${on}
     <key>StandardOutPath</key><string>${xmlEscape(join(o.logDir, "nats.log"))}</string>
     <key>StandardErrorPath</key><string>${xmlEscape(join(o.logDir, "nats.err.log"))}</string>
 </dict>
@@ -186,7 +190,7 @@ export function writeNatsSetup(natsServer: string | null = findNatsServer()): { 
   mkdirSync(logDir, { recursive: true });
   const plist = natsPlistPath();
   mkdirSync(join(home, "Library", "LaunchAgents"), { recursive: true });
-  writePrivate(plist, renderNatsPlist({ natsServer, confPath: conf, logDir }));
+  writePrivate(plist, renderNatsPlist({ natsServer, confPath: conf, logDir, autostart: loadPailotBroker() === "nats" }));
   return { conf, plist };
 }
 
@@ -210,6 +214,7 @@ export async function runNats(args: string[]): Promise<void> {
         const { conf, plist } = writeNatsSetup();
         console.log(`wrote ${conf} (0600)\nwrote ${plist}`);
         console.log("config.json was not changed. Next: aibroker nats start, then set pailot.broker to \"nats\" and restart the daemon.");
+        if (loadPailotBroker() !== "nats") console.log("NATS stays off (no start at login) until pailot.broker is \"nats\"; the plist is written with RunAtLoad false.");
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err));
         process.exitCode = 1;
@@ -225,6 +230,11 @@ export async function runNats(args: string[]): Promise<void> {
         console.error(`${confPath} has an mqtt block without authorization — refusing to start an open listener. Set MQTT_TOKEN and run \`aibroker nats setup\`.`);
         process.exitCode = 1;
         return;
+      }
+      if (existsSync(plist)) {
+        const cur = readFileSync(plist, "utf-8");
+        const on = cur.replace(/(<key>(?:RunAtLoad|KeepAlive)<\/key>)<false\/>/g, "$1<true/>");
+        if (on !== cur) writePrivate(plist, on);
       }
       const b = run("launchctl", ["bootstrap", domain, plist]);
       if (!b.ok && !/already|5:|36:/i.test(b.out)) console.error(b.out);

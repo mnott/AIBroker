@@ -13,6 +13,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { log } from "../../core/log.js";
 import { enqueue } from "./message-queue.js";
 import { listLocalAddresses, startAdvertising, stopAdvertising, watchAddresses } from "./hub-discovery.js";
@@ -486,6 +487,62 @@ const hooks: MqttBackendHooks = {
   },
 };
 
+/** Listener (pid + command) on a TCP port, via lsof; null when unknown. */
+export function findPortHolder(port: number): { pid: string; command: string } | null {
+  try {
+    const r = spawnSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fpc"], { encoding: "utf8" });
+    const out = r.stdout ?? "";
+    const pid = /^p(\d+)/m.exec(out)?.[1];
+    const command = /^c(.+)$/m.exec(out)?.[1];
+    return pid ? { pid, command: command ?? "?" } : null;
+  } catch { return null; }
+}
+
+export const BIND_RETRY_MS = 10_000;
+
+export interface AedesRetryDeps {
+  create: () => MqttBackend;
+  holder: (port: number) => { pid: string; command: string } | null;
+  wait: (ms: number) => Promise<void>;
+  maxAttempts?: number;
+}
+
+/**
+ * Start aedes. On EADDRINUSE log the port holder and retry every 10 s (a
+ * stray nats-server at boot must not disable the broker for the daemon's
+ * lifetime); any other failure disables the broker.
+ */
+export async function startAedesRetrying(
+  startOpts: { port: number; token?: string; bindHost?: string; version?: string },
+  kind: PailotBrokerKind,
+  deps: AedesRetryDeps = {
+    create: () => createAedesBackend(mqttCredentialsValid),
+    holder: findPortHolder,
+    wait: (ms) => new Promise(r => setTimeout(r, ms)),
+  },
+): Promise<MqttBackend | null> {
+  for (let attempt = 1; ; attempt++) {
+    const aedes = deps.create();
+    try { await aedes.start(startOpts, hooks); return aedes; }
+    catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      aedes.stop();
+      if (!/EADDRINUSE/.test(msg)) {
+        log(`[MQTT] aedes not available — MQTT broker disabled: ${msg}`);
+        return null;
+      }
+      const h = deps.holder(startOpts.port);
+      log(`[MQTT] port ${startOpts.port} in use by ${h ? `pid ${h.pid} (${h.command})` : "unknown process"}: ${msg}`);
+      if (h && /nats-server/.test(h.command) && kind !== "nats") {
+        log("[MQTT] NATS holds the PAILot port; run `aibroker nats stop`");
+      }
+      if (deps.maxAttempts && attempt >= deps.maxAttempts) return null;
+      log(`[MQTT] retrying bind in ${BIND_RETRY_MS / 1000}s`);
+      await deps.wait(BIND_RETRY_MS);
+    }
+  }
+}
+
 /**
  * Start the PAILot MQTT broker on the backend chosen by pailot.broker in
  * config.json (aedes by default). A nats backend that cannot start falls back
@@ -513,13 +570,8 @@ export async function startMqttBroker(version?: string): Promise<void> {
     }
   }
   if (!chosen) {
-    const aedes = createAedesBackend(mqttCredentialsValid);
-    try { await aedes.start(startOpts, hooks); chosen = aedes; }
-    catch (err) {
-      log(`[MQTT] aedes not available — MQTT broker disabled: ${err instanceof Error ? err.message : err}`);
-      aedes.stop();
-      return;
-    }
+    chosen = await startAedesRetrying(startOpts, kind);
+    if (!chosen) return;
   }
   backend = chosen;
 

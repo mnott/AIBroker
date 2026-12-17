@@ -6,7 +6,8 @@ import "./home-guard.js";
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { handleInboundPublish, setMqttInboundHandler } from "../src/adapters/pailot/mqtt-broker.js";
+import { handleInboundPublish, setMqttInboundHandler, startAedesRetrying } from "../src/adapters/pailot/mqtt-broker.js";
+import { renderNatsPlist } from "../src/adapters/pailot/nats-setup.js";
 
 function packet(topic: string, payload: Record<string, unknown>) {
   return { topic, payload: Buffer.from(JSON.stringify(payload)) };
@@ -447,4 +448,49 @@ test("nats helpers: subject->topic and connz mqtt client ids", () => {
     ["pailot-1", "aibroker-loopback"],
   );
   assert.deepEqual(mqttClientIdsFromConnz(null), []);
+});
+
+test("nats plist: RunAtLoad/KeepAlive false unless autostart (broker=nats)", () => {
+  const base = { natsServer: "/x/nats-server", confPath: "/x/nats.conf", logDir: "/x/logs" };
+  const off = renderNatsPlist(base);
+  assert.match(off, /<key>RunAtLoad<\/key><false\/>/);
+  assert.match(off, /<key>KeepAlive<\/key><false\/>/);
+  const on = renderNatsPlist({ ...base, autostart: true });
+  assert.match(on, /<key>RunAtLoad<\/key><true\/>/);
+  assert.match(on, /<key>KeepAlive<\/key><true\/>/);
+});
+
+test("aedes EADDRINUSE: logs holder, hints nats stop, retries until bound", async () => {
+  let calls = 0, waits = 0;
+  const fake = (fail: boolean) => ({
+    start: async () => { if (fail) throw new Error("listen EADDRINUSE: address already in use :::8765"); },
+    stop: () => {},
+  }) as any;
+  const orig = process.stderr.write.bind(process.stderr);
+  let logged = "";
+  process.stderr.write = ((c: any) => { logged += c.toString(); return true; }) as typeof process.stderr.write;
+  let got: unknown = null;
+  try {
+    got = await startAedesRetrying({ port: 8765 }, "aedes", {
+      create: () => fake(++calls <= 2),
+      holder: () => ({ pid: "42", command: "nats-server" }),
+      wait: async () => { waits++; },
+    });
+  } finally { process.stderr.write = orig; }
+  assert.ok(got);
+  assert.equal(calls, 3);
+  assert.equal(waits, 2);
+  assert.match(logged, /pid 42 \(nats-server\)/);
+  assert.match(logged, /aibroker nats stop/);
+});
+
+test("aedes non-EADDRINUSE failure disables the broker without retry", async () => {
+  let waits = 0;
+  const got = await startAedesRetrying({ port: 8765 }, "aedes", {
+    create: () => ({ start: async () => { throw new Error("boom"); }, stop: () => {} }) as any,
+    holder: () => null,
+    wait: async () => { waits++; },
+  });
+  assert.equal(got, null);
+  assert.equal(waits, 0);
 });
