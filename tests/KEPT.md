@@ -73,3 +73,6 @@ Tests are governed: a test file stays only with evidence. (a) a real product bug
 | test/activity.test.ts | a | activity feed append/route/no-push: rotation+filter, activity IPC appends and forwards silent/direct to PAILot, silent broadcastText skips APNs |
 | test/mqtt-backend-contract.test.ts | c | PAILot app wire contract (MQTT over TLS, user pailot, QoS1, retained status, inbound routing) must hold identically on the aedes and nats backends |
 | test/mail-gmail.test.ts | a | gmail REST ingress: sender/DKIM gate, history+push dedup, 404 resync, watch renewal, poll-only fallback; IMAP config unaffected |
+| test/fixtures/agentish-traffic/chains.json | c | fixture for test/agentish-traffic.test.ts |
+| test/fixtures/agentish-traffic/invalid.jsonl | c | fixture for test/agentish-traffic.test.ts |
+| test/fixtures/agentish-traffic/valid.jsonl | c | fixture for test/agentish-traffic.test.ts |
