@@ -93,13 +93,13 @@ test("dkimAligned: pass aligned, fail absent, fail misaligned", () => {
 });
 
 test("dkimAligned: Gmail header.i= form, every dkim=pass entry checked", () => {
-  // the exact Gmail Authentication-Results header from the jobup.ch dry-run
+  // Gmail-style Authentication-Results with header.i= and two dkim=pass entries
   const gmailHeader = [
     "mx.google.com;",
-    "       dkim=pass header.i=@jobup.ch header.s=7x3vak52zj4v7iwivxtyuy67stqyxdun header.b=BB5nyDAu;",
-    "       dkim=pass header.i=@amazonses.com header.s=shh3fegwg5fppqsuzphvschd53n6ihuv header.b=LI5knpOQ;",
+    "       dkim=pass header.i=@alerts.example.com header.s=sel1 header.b=abc123;",
+    "       dkim=pass header.i=@mailer.example.net header.s=sel1 header.b=abc123;",
   ].join("\n");
-  assert.equal(dkimAligned(gmailHeader, "jobup.ch"), true); // second entry aligns
+  assert.equal(dkimAligned(gmailHeader, "alerts.example.com"), true); // first entry aligns
   assert.equal(dkimAligned(gmailHeader, "example.org"), false); // neither entry aligns
   assert.equal(dkimAligned("dkim=pass header.i=noreply@sub.example.com", "example.com"), true); // user@domain form
   assert.equal(dkimAligned("dkim=fail header.i=@example.com", "example.com"), false); // fail never counts
@@ -107,7 +107,7 @@ test("dkimAligned: Gmail header.i= form, every dkim=pass entry checked", () => {
   assert.equal(dkimAligned("dkim=none header.i=@example.com", "example.com"), false);
   // a non-aligned first pass entry does not block an aligned later entry
   assert.equal(
-    dkimAligned("dkim=pass header.i=@amazonses.com; dkim=pass header.d=example.org", "example.org"),
+    dkimAligned("dkim=pass header.i=@mailer.example.net; dkim=pass header.d=example.org", "example.org"),
     true,
   );
   // bare d= still works alongside header.i=
