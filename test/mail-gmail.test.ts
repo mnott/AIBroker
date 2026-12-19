@@ -9,7 +9,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { loadMailConfig, gmailRoutes, type MailboxConfig } from "../src/daemon/mail-core.js";
 import {
   matchSender, matchSubject, dkimAligned, decide, deliveryLine, fromAddress, pruneDelivered,
-  processNew, processHistory, resync, ensureWatch, pushConfigured,
+  processNew, processHistory, resync, ensureWatch, pushConfigured, startGmailIngress,
   gmailAccessToken, pubsubAccessToken, __resetTokenCache,
   type GmailDeps, type GmailState, type GmailMeta,
 } from "../src/daemon/mail-gmail.js";
@@ -465,4 +465,57 @@ test("loadMailConfig: gmail entry (no credentialsFile) and IMAP entry both load;
   const imap = boxes.find((b) => b.name === "imap-box")!;
   assert.equal(imap.kind, undefined);
   assert.equal(imap.credentialsFile, "/x/creds.json");
+});
+// --- start-up watch / first-start resync -----------------------------------------
+
+const settle = () => new Promise((r) => setTimeout(r, 50));
+
+test("startGmailIngress: fresh start with pubsub watches at once, stores historyId, resyncs once; dedup on next poll", async () => {
+  const h = harness({});
+  const calls: string[] = [];
+  const fetch = authed([
+    { match: /\/users\/me\/watch/, handler: () => { calls.push("watch"); return json({ historyId: "50", expiration: String(Date.now() + 7 * 86400_000) }); } },
+    { match: /\/users\/me\/messages\?/, handler: () => { calls.push("list"); return json({ messages: [{ id: "m1" }] }); } },
+    { match: /\/users\/me\/messages\/m1/, handler: () => msgMeta("m1", "n@example.org", { authResults: "dkim=pass header.d=example.org" }) },
+    { match: /\/users\/me\/history/, handler: () => json({ historyId: "51", history: [{ messagesAdded: [{ message: { id: "m1" } }] }] }) },
+  ]);
+  const topicMb: MailboxConfig = { ...mb, pubsub: { topic: "projects/p/topics/inbox" } };
+  const stop = startGmailIngress(topicMb, { ...h.deps, fetch });
+  await settle();
+  assert.deepEqual(calls, ["watch", "list"]);
+  assert.equal(h.getState().lastHistoryId, "50");
+  assert.ok(h.getState().watchExpiration);
+  assert.equal(h.delivered.length, 1);
+  assert.ok(h.logs.some((l) => /mail-gmail: site watch active until \d{4}-.*, historyId 50/.test(l)));
+  await processHistory(topicMb, { ...h.deps, fetch });
+  assert.equal(h.delivered.length, 1); // dedup
+  stop();
+});
+
+test("startGmailIngress: fresh start without pubsub seeds historyId from profile and resyncs", async () => {
+  const h = harness({});
+  let watchCalled = false;
+  const fetch = authed([
+    { match: /\/users\/me\/watch/, handler: () => { watchCalled = true; return json({}); } },
+    { match: /\/users\/me\/profile/, handler: () => json({ historyId: "900" }) },
+    { match: /\/users\/me\/messages\?/, handler: () => json({ messages: [] }) },
+  ]);
+  const stop = startGmailIngress(mb, { ...h.deps, fetch });
+  await settle();
+  assert.equal(watchCalled, false);
+  assert.equal(h.getState().lastHistoryId, "900");
+  assert.ok(h.logs.some((l) => /site poll-only, historyId 900/.test(l)));
+  stop();
+});
+
+test("ensureWatch: renews when stored watch expires within 24h", async () => {
+  const now = 100 * 3600_000;
+  const h = harness({ lastHistoryId: "5", lastWatchAt: now - 1000, watchExpiration: now + 3600_000 });
+  let watched = false;
+  const fetch = authed([
+    { match: /\/users\/me\/watch/, handler: () => { watched = true; return json({ historyId: "6", expiration: String(now + 7 * 86400_000) }); } },
+  ]);
+  await ensureWatch({ ...mb, pubsub: { topic: "projects/p/topics/inbox" } }, { ...h.deps, fetch, now: () => now });
+  assert.equal(watched, true);
+  assert.equal(h.getState().watchExpiration, now + 7 * 86400_000);
 });

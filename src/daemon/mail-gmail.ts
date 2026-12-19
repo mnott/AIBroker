@@ -378,15 +378,7 @@ export async function processNew(
 export async function resync(mb: MailboxConfig, deps: GmailDeps = {}): Promise<void> {
   const logf = deps.log ?? doLog;
   logf(`mail-gmail: ${mb.name} history expired (404) — resyncing from the last 2 days of INBOX`);
-  const q = new URLSearchParams({ q: "in:inbox newer_than:2d", maxResults: "500" });
-  const res = await gmailFetch(mb, deps, `/users/me/messages?${q}`);
-  if (res.ok) {
-    const j = (await res.json()) as { messages?: { id?: string }[] };
-    const ids = (j.messages ?? []).map((m) => m.id).filter((x): x is string => Boolean(x));
-    await processNew(mb, ids, deps);
-  } else {
-    logf(`mail-gmail: ${mb.name} resync messages.list failed: HTTP ${res.status}`);
-  }
+  await scanRecentInbox(mb, deps);
   const p = await gmailFetch(mb, deps, "/users/me/profile");
   if (p.ok) {
     const j = (await p.json()) as { historyId?: string };
@@ -399,6 +391,20 @@ export async function resync(mb: MailboxConfig, deps: GmailDeps = {}): Promise<v
   }
 }
 
+/** messages.list q="in:inbox newer_than:2d" through the normal route matching and dedup. */
+export async function scanRecentInbox(mb: MailboxConfig, deps: GmailDeps = {}): Promise<void> {
+  const logf = deps.log ?? doLog;
+  const q = new URLSearchParams({ q: "in:inbox newer_than:2d", maxResults: "500" });
+  const res = await gmailFetch(mb, deps, `/users/me/messages?${q}`);
+  if (res.ok) {
+    const j = (await res.json()) as { messages?: { id?: string }[] };
+    const ids = (j.messages ?? []).map((m) => m.id).filter((x): x is string => Boolean(x));
+    await processNew(mb, ids, deps);
+  } else {
+    logf(`mail-gmail: ${mb.name} resync messages.list failed: HTTP ${res.status}`);
+  }
+}
+
 /**
  * One history pass: users.history.list from the stored historyId (messageAdded,
  * INBOX, following nextPageToken), then process the new ids and advance the
@@ -407,7 +413,7 @@ export async function resync(mb: MailboxConfig, deps: GmailDeps = {}): Promise<v
 export async function processHistory(mb: MailboxConfig, deps: GmailDeps = {}): Promise<ProcessResult | null> {
   const state = (deps.loadState ?? loadGmailState)();
   if (!state.lastHistoryId) {
-    (deps.log ?? doLog)(`mail-gmail: ${mb.name} no historyId stored — watching on the next renewal`);
+    (deps.log ?? doLog)(`mail-gmail: ${mb.name} no historyId stored — waiting for the start-up watch/profile seed`);
     return null;
   }
   const ids: string[] = [];
@@ -450,7 +456,9 @@ export async function ensureWatch(mb: MailboxConfig, deps: GmailDeps = {}): Prom
   const save = deps.saveState ?? saveGmailState;
   const state = load();
   const topic = mb.pubsub?.topic;
-  const stale = !state.lastWatchAt || now - state.lastWatchAt >= WATCH_REFRESH_MS;
+  const stale = !state.lastWatchAt || now - state.lastWatchAt >= WATCH_REFRESH_MS
+    || !state.lastHistoryId
+    || (state.watchExpiration !== undefined && state.watchExpiration - now < WATCH_REFRESH_MS);
   if (topic && stale) {
     const res = await gmailFetch(mb, deps, "/users/me/watch", {
       method: "POST",
@@ -491,6 +499,7 @@ const delay = (ms: number) => new Promise((r) => setTimeout(r, ms).unref?.());
 async function pullLoop(mb: MailboxConfig, signal: { stopped: boolean }, deps: GmailDeps): Promise<void> {
   const logf = deps.log ?? doLog;
   let backoff = PULL_BACKOFF_MIN;
+  let enoentLogged = false;
   while (!signal.stopped) {
     try {
       const token = await pubsubAccessToken(mb.pubsub!.serviceAccountKeyFile!, deps);
@@ -520,7 +529,12 @@ async function pullLoop(mb: MailboxConfig, signal: { stopped: boolean }, deps: G
       }
       backoff = PULL_BACKOFF_MIN;
     } catch (e) {
-      logf(`mail-gmail: ${mb.name} pull error: ${e instanceof Error ? e.message : String(e)} — retry in ${Math.round(backoff / 1000)}s`);
+      const missingKey = (e as NodeJS.ErrnoException)?.code === "ENOENT";
+      if (missingKey) backoff = PULL_BACKOFF_MAX; // recheck every 300 s, log once per start
+      if (!missingKey || !enoentLogged) {
+        logf(`mail-gmail: ${mb.name} pull error: ${e instanceof Error ? e.message : String(e)} — retry in ${Math.round(backoff / 1000)}s`);
+      }
+      if (missingKey) enoentLogged = true;
     }
     if (signal.stopped) return;
     await delay(backoff);
@@ -548,7 +562,16 @@ export function startGmailIngress(mb: MailboxConfig, deps: GmailDeps = {}): () =
 
   void (async () => {
     try {
+      const fresh = !(deps.loadState ?? loadGmailState)().lastHistoryId;
       await ensureWatch(mb, deps);
+      const st = (deps.loadState ?? loadGmailState)();
+      logf(st.watchExpiration && mb.pubsub?.topic
+        ? `mail-gmail: ${mb.name} watch active until ${new Date(st.watchExpiration).toISOString()}, historyId ${st.lastHistoryId ?? "?"}`
+        : `mail-gmail: ${mb.name} poll-only, historyId ${st.lastHistoryId ?? "?"}`);
+      if (fresh && st.lastHistoryId) {
+        logf(`mail-gmail: ${mb.name} first start — scanning the last 2 days of INBOX`);
+        await scanRecentInbox(mb, deps);
+      }
     } catch (e) {
       logf(`mail-gmail: ${mb.name} watch failed: ${e instanceof Error ? e.message : String(e)}`);
     }
