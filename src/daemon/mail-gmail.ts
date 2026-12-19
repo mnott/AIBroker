@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { log as defaultLog } from "../core/log.js";
 import { loadJson, saveJson } from "../core/json-store.js";
 import { stateDir } from "./owner-rename.js";
-import { expandHome, findMailbox, type MailboxConfig } from "./mail-core.js";
+import { expandHome, findMailbox, gmailRoutes, type GmailMatch, type GmailRoute, type MailboxConfig } from "./mail-core.js";
 
 const GMAIL = "https://gmail.googleapis.com/gmail/v1";
 const PUBSUB = "https://pubsub.googleapis.com/v1";
@@ -32,7 +32,7 @@ const PULL_BACKOFF_MAX = 5 * 60_000;
 // --- deps ---------------------------------------------------------------------
 
 export type GmailFetch = (url: string, init?: RequestInit) => Promise<Response>;
-export type DeliverFn = (mb: MailboxConfig, body: string) => Promise<{ ok: boolean; detail: string }>;
+export type DeliverFn = (mb: MailboxConfig, route: GmailRoute, body: string) => Promise<{ ok: boolean; detail: string }>;
 
 export interface GmailDeps {
   fetch?: GmailFetch;
@@ -46,10 +46,10 @@ export interface GmailDeps {
 const doFetch: GmailFetch = (url, init) => fetch(url, init);
 const doLog = (line: string) => defaultLog(line);
 
-/** Deposit into the owner session mailbox (same path as the IMAP ingress). */
-export const deliverToOwner: DeliverFn = async (mb, body) => {
+/** Deposit into the route owner's session mailbox (same path as the IMAP ingress). */
+export const deliverToOwner: DeliverFn = async (mb, route, body) => {
   const { deliverMachineMessage } = await import("./inbound.js");
-  return deliverMachineMessage(`mail-${mb.name}`, mb.owner, body);
+  return deliverMachineMessage(`mail-${mb.name}`, route.owner ?? mb.owner, body);
 };
 
 // --- state ----------------------------------------------------------------------
@@ -105,15 +105,30 @@ function domainOf(addr: string): string {
 }
 
 /** Sender gate: exact address in match.senders, or From domain (subdomains included) in match.senderDomains. */
-export function matchSender(mb: MailboxConfig, fromHeader: string): { match: boolean; reason: string } {
+export function matchSender(src: MailboxConfig | GmailMatch, fromHeader: string): { match: boolean; reason: string } {
+  const match: GmailMatch | undefined = isMatchLiteral(src) ? src : src.match;
   const addr = fromAddress(fromHeader);
-  const senders = (mb.match?.senders ?? []).map(norm).filter(Boolean);
+  const senders = (match?.senders ?? []).map(norm).filter(Boolean);
   if (addr && senders.includes(addr)) return { match: true, reason: `sender ${addr}` };
   const domain = domainOf(addr);
-  for (const d of (mb.match?.senderDomains ?? []).map((x) => norm(x).replace(/^@/, "")).filter(Boolean)) {
+  for (const d of (match?.senderDomains ?? []).map((x) => norm(x).replace(/^@/, "")).filter(Boolean)) {
     if (domain && (domain === d || domain.endsWith("." + d))) return { match: true, reason: `domain ${domain} in ${d}` };
   }
   return { match: false, reason: "sender not matched" };
+}
+
+/** A GmailMatch literal carries its own criteria keys; a MailboxConfig carries `match`. */
+function isMatchLiteral(src: MailboxConfig | GmailMatch): src is GmailMatch {
+  const o = src as Record<string, unknown>;
+  return "senderDomains" in o || "senders" in o || "subjectRegex" in o || "gmailQuery" in o;
+}
+
+/** Case-insensitive subject gate; a route without subjectRegex passes. */
+export function matchSubject(subjectRegex: string | undefined, subject: string): { match: boolean; reason: string } {
+  if (!subjectRegex) return { match: true, reason: "" };
+  let re: RegExp;
+  try { re = new RegExp(subjectRegex, "i"); } catch { return { match: false, reason: "subjectRegex invalid" }; }
+  return re.test(subject ?? "") ? { match: true, reason: `subject ~/${subjectRegex}/i` } : { match: false, reason: "subject not matched" };
 }
 
 /**
@@ -135,23 +150,53 @@ export function dkimAligned(authResults: string, fromDomain: string): boolean {
 export interface GmailMeta { id: string; from: string; subject: string; date: string; authResults: string }
 
 export type GmailDecision =
-  | { action: "deliver"; reason: string }
+  | { action: "deliver"; reason: string; route: GmailRoute }
   | { action: "ignore"; reason: string }
   | { action: "duplicate"; reason: string }
-  | { action: "dkim-reject"; reason: string };
+  | { action: "dkim-reject"; reason: string; route: GmailRoute };
 
-export function decide(mb: MailboxConfig, meta: GmailMeta, deliveredIds: Set<string>): GmailDecision {
+/**
+ * First matching route wins. A route matches when its sender criteria (exact
+ * address or domain incl. subdomains) AND its optional subjectRegex both hit
+ * (a route with only subjectRegex matches on subject alone); when its
+ * gmailQuery is present the message id must be in the route's query id set.
+ * requireDkimPass is per route: a route whose sender criteria match but whose
+ * DKIM fails is rejected for that route and evaluation continues with the
+ * following routes.
+ */
+export function decide(
+  mb: MailboxConfig, meta: GmailMeta, deliveredIds: Set<string>,
+  queryIds?: Map<string, Set<string>>,
+): GmailDecision {
   if (deliveredIds.has(meta.id)) return { action: "duplicate", reason: "already delivered" };
-  const m = matchSender(mb, meta.from);
-  if (!m.match) return { action: "ignore", reason: m.reason };
-  if (mb.requireDkimPass && !dkimAligned(meta.authResults, domainOf(fromAddress(meta.from)))) {
-    return { action: "dkim-reject", reason: "dkim=pass missing or d= not aligned" };
+  const addr = fromAddress(meta.from);
+  const fromDomain = domainOf(addr);
+  const hasSenderCriteria = (r: GmailRoute) =>
+    Boolean((r.match.senders ?? []).length || (r.match.senderDomains ?? []).length);
+  let dkimRejected: GmailRoute | undefined;
+  for (const route of gmailRoutes(mb)) {
+    const sender = matchSender(route.match, meta.from);
+    const subject = matchSubject(route.match.subjectRegex, meta.subject);
+    const senderCriteria = hasSenderCriteria(route);
+    const senderOk = senderCriteria ? sender.match : true; // no sender criteria: subject (or everything) decides
+    const subjectOk = route.match.subjectRegex ? subject.match : true;
+    if (!senderOk || !subjectOk) continue;
+    if (route.match.gmailQuery && !queryIds?.get(route.name)?.has(meta.id)) continue;
+    if (route.requireDkimPass && !dkimAligned(meta.authResults, fromDomain)) {
+      dkimRejected = dkimRejected ?? route; // rejected for this route; try the next
+      continue;
+    }
+    const reasons = [senderCriteria ? sender.reason : null, subjectOk && route.match.subjectRegex ? subject.reason : null]
+      .filter(Boolean).join("; ");
+    return { action: "deliver", reason: reasons || "route matched", route };
   }
-  return { action: "deliver", reason: m.reason };
+  if (dkimRejected) return { action: "dkim-reject", reason: "dkim=pass missing or d= not aligned", route: dkimRejected };
+  return { action: "ignore", reason: "no route matched" };
 }
 
-export function deliveryLine(mb: MailboxConfig, meta: GmailMeta): string {
-  return `[Mail:${mb.name}] id=${meta.id} from=${fromAddress(meta.from)} subject=${meta.subject} date=${meta.date}`;
+export function deliveryLine(mb: MailboxConfig, meta: GmailMeta, route?: GmailRoute): string {
+  const tag = route?.tag || route?.name || mb.name;
+  return `[Mail:${tag}] id=${meta.id} from=${fromAddress(meta.from)} subject=${meta.subject} date=${meta.date}`;
 }
 
 // --- OAuth (gmail refresh token; never logged, never written) ---------------------
@@ -243,6 +288,32 @@ export async function fetchMeta(mb: MailboxConfig, id: string, deps: GmailDeps):
 export interface ProcessResult { delivered: number; ignored: number; dkimRejected: number; lines: string[] }
 
 /**
+ * Per-route gmailQuery id sets: one messages.list per route that has a
+ * gmailQuery, q="in:inbox newer_than:2d (<query>)", returned ids as the
+ * route's id set. Route name -> matching message ids.
+ */
+export async function fetchRouteQueryIds(
+  mb: MailboxConfig, deps: GmailDeps,
+): Promise<Map<string, Set<string>>> {
+  const result = new Map<string, Set<string>>();
+  for (const route of gmailRoutes(mb)) {
+    const q = route.match.gmailQuery;
+    if (!q) continue;
+    const params = new URLSearchParams({ q: `in:inbox newer_than:2d (${q})`, maxResults: "500" });
+    const res = await gmailFetch(mb, deps, `/users/me/messages?${params}`);
+    const ids = new Set<string>();
+    if (res.ok) {
+      const j = (await res.json()) as { messages?: { id?: string }[] };
+      for (const m of j.messages ?? []) if (m.id) ids.add(m.id);
+    } else {
+      (deps.log ?? doLog)(`mail-gmail: ${mb.name} route ${route.name} gmailQuery list failed: HTTP ${res.status}`);
+    }
+    result.set(route.name, ids);
+  }
+  return result;
+}
+
+/**
  * Process candidate message ids: fetch metadata, decide, deliver matches.
  * Marks delivered only on an ok deliver result (failed ones retry next cycle).
  * dryRun: report what would be delivered, deliver nothing, change no state.
@@ -258,31 +329,33 @@ export async function processNew(
   const now = (deps.now ?? Date.now)();
   const state = load();
   const deliveredIds = new Set(Object.keys(state.delivered));
+  const queryIds = await fetchRouteQueryIds(mb, deps);
   const out: ProcessResult = { delivered: 0, ignored: 0, dkimRejected: 0, lines: [] };
   let stateDirty = false;
   for (const id of ids) {
     if (deliveredIds.has(id)) continue;
     const meta = await fetchMeta(mb, id, deps);
-    const d = decide(mb, meta, deliveredIds);
-    if (d.action === "ignore") { out.ignored++; continue; } // ignored completely, no log
+    const d = decide(mb, meta, deliveredIds, queryIds);
+    if (d.action === "ignore") { out.ignored++; continue; } // no route matched: untouched, no log
+    if (d.action === "duplicate") continue; // unreachable here (skipped above); narrows the union
     if (d.action === "dkim-reject") {
       out.dkimRejected++;
-      out.lines.push(`mail-gmail: ${mb.name} rejected id=${id} from=${domainOf(fromAddress(meta.from)) || "?"} reason=${d.reason}`);
+      out.lines.push(`mail-gmail: ${mb.name} rejected id=${id} route=${d.route.name} from=${domainOf(fromAddress(meta.from)) || "?"} reason=${d.reason}`);
       logf(out.lines[out.lines.length - 1]);
       continue;
     }
     if (dryRun) {
       out.delivered++;
-      out.lines.push(`would deliver id=${id} reason=${d.reason} :: ${deliveryLine(mb, meta)}`);
+      out.lines.push(`would deliver id=${id} route=${d.route.name} reason=${d.reason} :: ${deliveryLine(mb, meta, d.route)}`);
       continue;
     }
-    const r = await deliver(mb, deliveryLine(mb, meta));
+    const r = await deliver(mb, d.route, deliveryLine(mb, meta, d.route));
     if (!r.ok) continue; // not marked: retried next cycle
     out.delivered++;
     deliveredIds.add(id);
     state.delivered[id] = now;
     stateDirty = true;
-    out.lines.push(`mail-gmail: ${mb.name} delivered id=${id} from=${domainOf(fromAddress(meta.from)) || "?"} reason=${d.reason}`);
+    out.lines.push(`mail-gmail: ${mb.name} delivered id=${id} route=${d.route.name} from=${domainOf(fromAddress(meta.from)) || "?"} reason=${d.reason}`);
     logf(out.lines[out.lines.length - 1]);
   }
   if (stateDirty && !dryRun) save(pruneDelivered(state, now));
