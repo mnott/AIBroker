@@ -43,11 +43,62 @@ export interface MailboxConfig {
   /** Push notifications via Pub/Sub pull; missing serviceAccountKeyFile -> poll-only. */
   pubsub?: { subscription?: string; topic?: string; serviceAccountKeyFile?: string };
   /** Sender gate for gmail: From domain (subdomains included) or exact address. */
-  match?: { senderDomains?: string[]; senders?: string[] };
+  match?: GmailMatch;
   /** Require dkim=pass aligned with the From domain before delivering. */
   requireDkimPass?: boolean;
+  /**
+   * Ordered delivery routes for kind "gmail" (first match wins). A legacy
+   * entry with only top-level match/owner/requireDkimPass is normalised into
+   * one route (name = mailbox name); see gmailRoutes().
+   */
+  routes?: GmailRoute[];
   /** Poll interval in seconds (default 180). */
   pollSeconds?: number;
+}
+
+/** Match criteria of a gmail route (or of a legacy top-level match). */
+export interface GmailMatch {
+  /** From domains (subdomains included, case-insensitive). */
+  senderDomains?: string[];
+  /** Exact From addresses (case-insensitive). */
+  senders?: string[];
+  /** Case-insensitive regex applied to the Subject; alone it matches on subject only. */
+  subjectRegex?: string;
+  /**
+   * Gmail search query; when present the message must also be returned by
+   * messages.list q="in:inbox newer_than:2d (<gmailQuery>)" (fetched once per
+   * cycle per route) for the route to match.
+   */
+  gmailQuery?: string;
+}
+
+/** One delivery route of a gmail mailbox. */
+export interface GmailRoute {
+  name: string;
+  match: GmailMatch;
+  /** Session that receives the mail; defaults to the mailbox-level owner. */
+  owner?: string;
+  /** Delivery prefix tag [Mail:<tag>]; defaults to the route name. */
+  tag?: string;
+  /** Require dkim=pass aligned with the From domain for this route. */
+  requireDkimPass?: boolean;
+}
+
+/**
+ * The effective routes of a mailbox: `routes` when present, otherwise a
+ * legacy top-level match/owner/requireDkimPass normalised into one route
+ * named after the mailbox.
+ */
+export function gmailRoutes(mb: MailboxConfig): GmailRoute[] {
+  if (mb.routes && mb.routes.length > 0) {
+    return mb.routes.map((r) => ({ ...r, name: r.name || mb.name }));
+  }
+  return [{
+    name: mb.name,
+    match: mb.match ?? {},
+    ...(mb.owner ? { owner: mb.owner } : {}),
+    ...(mb.requireDkimPass !== undefined ? { requireDkimPass: mb.requireDkimPass } : {}),
+  }];
 }
 
 export interface Credentials { user: string; pass: string; imap: string; smtp: string }

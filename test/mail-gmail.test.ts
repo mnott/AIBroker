@@ -6,9 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateKeyPairSync } from "node:crypto";
 
-import { loadMailConfig, type MailboxConfig } from "../src/daemon/mail-core.js";
+import { loadMailConfig, gmailRoutes, type MailboxConfig } from "../src/daemon/mail-core.js";
 import {
-  matchSender, dkimAligned, decide, deliveryLine, fromAddress, pruneDelivered,
+  matchSender, matchSubject, dkimAligned, decide, deliveryLine, fromAddress, pruneDelivered,
   processNew, processHistory, resync, ensureWatch, pushConfigured,
   gmailAccessToken, pubsubAccessToken, __resetTokenCache,
   type GmailDeps, type GmailState, type GmailMeta,
@@ -46,7 +46,7 @@ function harness(initial: Partial<GmailState> = {}) {
   const deps: GmailDeps = {
     loadState: () => state,
     saveState: (s) => { state = s; },
-    deliver: async (_mb, body) => { delivered.push(body); return { ok: true, detail: "ok" }; },
+    deliver: async (_mb, _route, body) => { delivered.push(body); return { ok: true, detail: "ok" }; },
     log: (l) => logs.push(l),
   };
   return { deps, delivered, logs, getState: () => state };
@@ -319,6 +319,107 @@ test("pubsubAccessToken: signs a JWT and exchanges it for a token", async () => 
   const tok = await pubsubAccessToken(keyFile, { fetch, now: () => 0 });
   assert.equal(tok, "pubsub-tok");
   assert.ok(assertion && assertion.split(".").length === 3); // a JWT
+});
+
+// --- routes --------------------------------------------------------------------
+
+const routed: MailboxConfig = {
+  name: "site", kind: "gmail", owner: "Default Owner", oauth: { tokenFile },
+  routes: [
+    { name: "jobs", match: { senderDomains: ["jobs.example.org"] }, owner: "Jobs Owner", tag: "jobs", requireDkimPass: true },
+    { name: "general", match: { senderDomains: ["example.org"], subjectRegex: "invoice" }, owner: "General Owner" },
+  ],
+};
+
+test("gmailRoutes: legacy top-level match/owner/requireDkimPass normalises into one route named after the mailbox", () => {
+  const routes = gmailRoutes(mb); // mb has top-level match, no routes
+  assert.equal(routes.length, 1);
+  assert.equal(routes[0].name, "site");
+  assert.deepEqual(routes[0].match, mb.match);
+  assert.equal(routes[0].owner, "Site Owner");
+  assert.equal(routes[0].requireDkimPass, undefined);
+  const strict: MailboxConfig = { ...mb, requireDkimPass: true };
+  assert.equal(gmailRoutes(strict)[0].requireDkimPass, true);
+  const withRoutes = gmailRoutes(routed);
+  assert.deepEqual(withRoutes.map((r) => r.name), ["jobs", "general"]);
+});
+
+test("decide: two routes, first match wins; per-route owner and [Mail:<tag>] prefix", () => {
+  const jobsMail = meta({ id: "j1", from: "hr@sub.jobs.example.org", authResults: "dkim=pass header.d=jobs.example.org" });
+  const d = decide(routed, jobsMail, new Set());
+  assert.equal(d.action, "deliver");
+  assert.equal(d.action === "deliver" && d.route.name, "jobs");
+  assert.match(deliveryLine(routed, jobsMail, d.action === "deliver" ? d.route : undefined), /^\[Mail:jobs\] id=j1 /);
+  // a jobs.example.org sender that fails DKIM on route "jobs" falls through:
+  // route "general" does not match its domain -> dkim-reject logged once
+  const badDkim = meta({ id: "j2", from: "hr@jobs.example.org", authResults: "dkim=fail" });
+  const d2 = decide(routed, badDkim, new Set());
+  assert.equal(d2.action, "dkim-reject");
+  // general route: sender domain + subjectRegex both hit, no tag -> prefix = route name
+  const gen = meta({ id: "g1", from: "a@example.org", subject: "Your INVOICE" });
+  const d3 = decide(routed, gen, new Set());
+  assert.equal(d3.action, "deliver");
+  assert.equal(d3.action === "deliver" && d3.route.name, "general");
+  assert.match(deliveryLine(routed, gen, d3.action === "deliver" ? d3.route : undefined), /^\[Mail:general\] id=g1 /);
+});
+
+test("decide: no route matches -> ignore (untouched); subjectRegex alone matches on subject", () => {
+  const d = decide(routed, meta({ id: "n1", from: "x@evil.com", subject: "nothing" }), new Set());
+  assert.equal(d.action, "ignore");
+  const subjectOnly: MailboxConfig = {
+    name: "s", kind: "gmail", owner: "O", oauth: { tokenFile },
+    routes: [{ name: "alerts", match: { subjectRegex: "^ALERT" }, owner: "Ops" }],
+  };
+  const hit = decide(subjectOnly, meta({ id: "s1", from: "anyone@anywhere.com", subject: "Alert: disk full" }), new Set());
+  assert.equal(hit.action, "deliver");
+  assert.equal(hit.action === "deliver" && hit.route.name, "alerts");
+  const miss = decide(subjectOnly, meta({ id: "s2", from: "anyone@anywhere.com", subject: "quiet" }), new Set());
+  assert.equal(miss.action, "ignore");
+});
+
+test("matchSubject: case-insensitive, invalid regex never matches", () => {
+  assert.equal(matchSubject("Hi", "say hi there").match, true);
+  assert.equal(matchSubject(undefined, "x").match, true);
+  assert.equal(matchSubject("(", "x").match, false);
+});
+
+test("processNew: per-route owner delivered, route name in log; no-match untouched and unlogged", async () => {
+  const h = harness();
+  const seenOwners: string[] = [];
+  const fetch = authed([
+    { match: /messages\/j1\?/, handler: () => msgMeta("j1", "hr@jobs.example.org", { authResults: "dkim=pass header.d=jobs.example.org" }) },
+    { match: /messages\/n1\?/, handler: () => msgMeta("n1", "x@evil.com") },
+  ]);
+  const deps: GmailDeps = {
+    ...h.deps, fetch,
+    deliver: async (_mb, route, body) => { seenOwners.push(route.owner ?? _mb.owner); h.delivered.push(body); return { ok: true, detail: "ok" }; },
+  };
+  const r = await processNew(routed, ["j1", "n1"], deps);
+  assert.equal(r.delivered, 1);
+  assert.equal(r.ignored, 1);
+  assert.equal(seenOwners[0], "Jobs Owner"); // route owner, not mailbox owner
+  assert.match(h.delivered[0], /^\[Mail:jobs\] id=j1 /);
+  assert.match(h.logs[0], /delivered id=j1 route=jobs/);
+  assert.equal(h.logs.filter((l) => l.includes("n1")).length, 0); // no-match: no log
+});
+
+test("processNew: gmailQuery restricts a route to the ids returned by messages.list", async () => {
+  const h = harness();
+  const queryMb: MailboxConfig = {
+    name: "q", kind: "gmail", owner: "O", oauth: { tokenFile },
+    routes: [{ name: "starred", match: { senderDomains: ["example.org"], gmailQuery: "is:starred" }, owner: "Star Owner" }],
+  };
+  let listed = false;
+  const fetch = authed([
+    { match: /messages\/q1\?/, handler: () => msgMeta("q1", "a@example.org") },
+    { match: /messages\/q2\?/, handler: () => msgMeta("q2", "b@example.org") },
+    { match: /\/messages\?q=in%3Ainbox/, handler: () => { listed = true; return json({ messages: [{ id: "q1" }] }); } },
+  ]);
+  const r = await processNew(queryMb, ["q1", "q2"], { ...h.deps, fetch });
+  assert.equal(listed, true); // one messages.list per cycle for the route
+  assert.equal(r.delivered, 1); // q1 in the query set, q2 not
+  assert.equal(r.ignored, 1);
+  assert.match(h.delivered[0], /^\[Mail:starred\] id=q1 /);
 });
 
 // --- IMAP config unaffected ----------------------------------------------------
