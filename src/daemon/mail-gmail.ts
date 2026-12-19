@@ -132,19 +132,31 @@ export function matchSubject(subjectRegex: string | undefined, subject: string):
 }
 
 /**
- * Authentication-Results must contain dkim=pass whose d= (or header.d=) domain
- * is aligned with the From domain (equal, or one is a subdomain of the other).
+ * Authentication-Results is split into ";"-separated entries; every entry
+ * starting with dkim=pass is considered (dkim=fail/neutral/none never count).
+ * The signing domain of an entry comes from header.d=, d=, or header.i= —
+ * Gmail emits header.i=@domain or header.i=user@domain, so the domain is the
+ * part after the last "@". True when any such domain is aligned with the From
+ * domain (equal, or one is a subdomain of the other).
  */
 export function dkimAligned(authResults: string, fromDomain: string): boolean {
   const ar = (authResults ?? "").toLowerCase();
-  const at = ar.indexOf("dkim=pass");
-  if (at < 0 || !fromDomain) return false;
-  // parameters of this result run until the next ";" or the next result keyword
-  const seg = ar.slice(at).split(/\s+(?:spf|dmarc|arc)=|;/)[0];
-  const m = /header\.d=([\w.-]+)|\bd=([\w.-]+)/.exec(seg);
-  const d = (m?.[1] ?? m?.[2] ?? "").toLowerCase();
-  if (!d) return false;
-  return d === fromDomain || fromDomain.endsWith("." + d) || d.endsWith("." + fromDomain);
+  if (!ar || !fromDomain) return false;
+  const aligned = (d: string) =>
+    Boolean(d) && (d === fromDomain || fromDomain.endsWith("." + d) || d.endsWith("." + fromDomain));
+  for (const raw of ar.split(";")) {
+    const entry = raw.trim();
+    if (!entry.startsWith("dkim=pass")) continue;
+    const m = /header\.d=([\w.-]+)|\bd=([\w.-]+)/.exec(entry);
+    if (m && aligned(m[1] ?? m[2] ?? "")) return true;
+    const i = /header\.i=(\S+)/.exec(entry);
+    if (i) {
+      const v = i[1];
+      const at = v.lastIndexOf("@");
+      if (aligned(at < 0 ? v : v.slice(at + 1))) return true;
+    }
+  }
+  return false;
 }
 
 export interface GmailMeta { id: string; from: string; subject: string; date: string; authResults: string }
