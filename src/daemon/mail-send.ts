@@ -99,6 +99,7 @@ export async function sendMail(mailboxName: string, input: SendInput, deps: Send
     const att = validateAttachments(input.attachments, deps.maxAttachmentBytes);
     if (!att.ok) return { ok: false, error: att.error };
 
+    if (!mb.credentialsFile) return { ok: false, error: `mailbox "${mb.name}" (kind ${mb.kind ?? "imap"}) has no credentialsFile — SMTP send is unavailable` };
     const creds = deps.creds ?? loadCredentials(mb.credentialsFile);
     const domain = creds.user.split("@")[1] ?? "localhost";
     const messageId = `<${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}@${domain}>`;
