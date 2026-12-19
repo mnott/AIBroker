@@ -18,7 +18,10 @@ import { stateDir } from "./owner-rename.js";
 
 export interface MailboxConfig {
   name: string;
-  credentialsFile: string;
+  /** Mailbox kind: "imap" (default, credentialsFile required) or "gmail" (REST + OAuth). */
+  kind?: "imap" | "gmail";
+  /** IMAP/SMTP credentials file (key=value, mode 600). Required unless kind is "gmail". */
+  credentialsFile?: string;
   /** Session / project name that receives accepted mail. Follows `owner rename`. */
   owner: string;
   /** Start the owner session when none is running (default true). */
@@ -32,6 +35,19 @@ export interface MailboxConfig {
   /** Display name for the From header of replies. */
   displayName?: string;
   folders?: { accepted?: string; rejected?: string; sent?: string; drafts?: string };
+  // --- kind: "gmail" only ---
+  /** Gmail account address (informational; the watch uses users/me). */
+  account?: string;
+  /** OAuth client config + refresh token file (never logged, never rewritten). */
+  oauth?: { coogleConfig?: string; tokenFile: string };
+  /** Push notifications via Pub/Sub pull; missing serviceAccountKeyFile -> poll-only. */
+  pubsub?: { subscription?: string; topic?: string; serviceAccountKeyFile?: string };
+  /** Sender gate for gmail: From domain (subdomains included) or exact address. */
+  match?: { senderDomains?: string[]; senders?: string[] };
+  /** Require dkim=pass aligned with the From domain before delivering. */
+  requireDkimPass?: boolean;
+  /** Poll interval in seconds (default 180). */
+  pollSeconds?: number;
 }
 
 export interface Credentials { user: string; pass: string; imap: string; smtp: string }
@@ -45,7 +61,13 @@ export function mailConfigPath(): string {
 export function loadMailConfig(path = mailConfigPath()): MailboxConfig[] {
   const r = loadJson<{ mailboxes?: MailboxConfig[] }>(path);
   if (r.status !== "ok" || !Array.isArray(r.data?.mailboxes)) return [];
-  return r.data.mailboxes.filter((m) => m && m.name && m.owner && m.credentialsFile);
+  return r.data.mailboxes.filter((m) => m && m.name && m.owner && mailboxUsable(m));
+}
+
+/** An entry is usable when it has credentials (imap) or a gmail token file. */
+export function mailboxUsable(m: MailboxConfig): boolean {
+  if (m.kind === "gmail") return Boolean(m.oauth?.tokenFile);
+  return Boolean(m.credentialsFile);
 }
 
 export function findMailbox(name: string, path?: string): MailboxConfig | undefined {

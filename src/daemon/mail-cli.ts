@@ -7,8 +7,32 @@ import { readFileSync } from "node:fs";
 
 const USAGE = "Usage: aibroker mail send --mailbox <name> --to <addr[,addr]> [--cc <addr[,addr]>] --subject <text> --body-file <path> [--in-reply-to <message-id>] [--no-quote] [--attach <path>]...";
 
+const GMAIL_USAGE = "Usage: aibroker mail gmail-check --mailbox <name> [--since 1d] [--dry-run]";
+
+/** `aibroker mail gmail-check --mailbox <n> [--since 1d] [--dry-run]`. Dry-run lists what would be delivered (with match reason) and changes no state. */
+async function runGmailCheck(rest: string[]): Promise<void> {
+  let mailbox = "";
+  let since: string | undefined;
+  let dryRun = false;
+  for (let i = 0; i < rest.length; i++) {
+    const k = rest[i];
+    if (k === "--dry-run") { dryRun = true; continue; }
+    if (!k.startsWith("--") || rest[i + 1] === undefined) { console.error(GMAIL_USAGE); process.exit(1); }
+    if (k === "--mailbox") { mailbox = rest[++i]; continue; }
+    if (k === "--since") { since = rest[++i]; continue; }
+    console.error(GMAIL_USAGE); process.exit(1);
+  }
+  if (!mailbox) { console.error(GMAIL_USAGE); process.exit(1); }
+  const { gmailCheck } = await import("./mail-gmail.js");
+  const r = await gmailCheck(mailbox, { since, dryRun });
+  for (const line of r.lines) console.log(line);
+  console.log(`gmail-check ${mailbox}${dryRun ? " (dry-run)" : ""}: delivered=${r.delivered} ignored=${r.ignored} dkim-rejected=${r.dkimRejected}`);
+  process.exit(0);
+}
+
 export async function runMail(args: string[]): Promise<void> {
   const [verb, ...rest] = args;
+  if (verb === "gmail-check") return runGmailCheck(rest);
   if (verb !== "send") { console.error(USAGE); process.exit(1); }
   const o: Record<string, string> = {};
   const attach: string[] = [];

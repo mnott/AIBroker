@@ -373,6 +373,7 @@ async function runMailbox(name: string, signal: { stopped: boolean }): Promise<v
     const mb = findMailbox(name);
     if (!mb) { log(`mail-ingress: ${name} no longer configured — stopping`); return; }
     try {
+      if (!mb.credentialsFile) { log(`mail-ingress: ${name} has no credentialsFile — stopping`); return; }
       const creds = loadCredentials(mb.credentialsFile);
       await session(mb, creds, signal);
       backoff = BACKOFF_MIN;
@@ -438,14 +439,22 @@ async function session(mb0: MailboxConfig, creds: Credentials, signal: { stopped
   try { await closedP; } finally { clearInterval(poll); clearInterval(stopWatch); }
 }
 
-/** Start one IDLE loop per configured mailbox. Returns a stop function. */
+/** Start one IDLE loop per configured IMAP mailbox; kind "gmail" gets the REST runner. Returns a stop function. */
 export function startMailIngress(): () => void {
   const signal = { stopped: false };
   const boxes = loadMailConfig();
   if (boxes.length === 0) return () => {};
+  const stops: (() => void)[] = [];
   for (const mb of boxes) {
-    log(`mail-ingress: starting ${mb.name} → ${mb.owner}`);
+    log(`mail-ingress: starting ${mb.name} → ${mb.owner}${mb.kind === "gmail" ? " (gmail)" : ""}`);
+    if (mb.kind === "gmail") {
+      void import("./mail-gmail.js").then(({ startGmailIngress }) => {
+        if (signal.stopped) return;
+        stops.push(startGmailIngress(mb));
+      }).catch((e) => log(`mail-ingress: ${mb.name} gmail start failed: ${e instanceof Error ? e.message : String(e)}`));
+      continue;
+    }
     void runMailbox(mb.name, signal);
   }
-  return () => { signal.stopped = true; };
+  return () => { signal.stopped = true; for (const s of stops) s(); };
 }
