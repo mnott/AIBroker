@@ -25,7 +25,7 @@ if (!claudeSessionId) process.exit(0);
 
 let tty = "";
 try { tty = execFileSync("ps", ["-o", "tty=", "-p", String(process.ppid)], { encoding: "utf8" }).trim(); } catch { process.exit(0); }
-if (!tty || tty === "??") process.exit(0);
+if (!tty) tty = "??";
 
 const sock = net.connect(SOCKET);
 sock.on("connect", () => sock.write(JSON.stringify({ method: "session_start", params: { claudeSessionId, cwd: payload.cwd, tty } }) + "\n"));
