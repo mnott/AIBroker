@@ -139,3 +139,17 @@ test("pane reused by a resumed session: registry entry moves to the new session,
   assert.ok(map["91a36aae-prev"] && map["other-pane"]);
   assert.equal(paneSuffix(map["5e5e5e5e-new"].uid), "6EFB737B-AAAA");
 });
+
+test("nudge: typed text on the input line sends no keystroke; empty line types the nudge", async () => {
+  const { typeNudge, armDeferredByInput, NUDGE_TEXT } = await import("../src/daemon/manage.js");
+  const m = { sessionId: "nudge-S", name: "n", history: [] } as never;
+  const keys: string[] = [];
+  const mk = (pane: string) => ({
+    deferred: () => armDeferredByInput("nudge-S", "nudge", { readPane: async () => pane, deposit: () => {}, log: () => {} }),
+    type: (_id: string, t: string) => { keys.push(t); },
+  });
+  assert.equal(await typeNudge(m, NUDGE_TEXT, mk(BOX("half typed words"))), false);
+  assert.deepEqual(keys, []);
+  assert.equal(await typeNudge(m, NUDGE_TEXT, mk(BOX(""))), true);
+  assert.deepEqual(keys, [NUDGE_TEXT]);
+});

@@ -79,3 +79,23 @@ test("name authority leaves a live holder and an already-named attach pane alone
   assert.equal(getPersistentSessionName("DEAD-3"), "Other");
   assert.equal(await moveStaleNamesToAttachPanes([snap({ id: "DEAD-3" }), attachPane]), 0, "live id is not stale");
 });
+
+test("self resolves by the caller's tty, not by an env id naming another pane", async () => {
+  const other = snap({ id: "OTHER", tty: "/dev/ttys002" });
+  const mine = snap({ id: "MINE", tty: "/dev/ttys001" });
+  const req = { itermSessionId: "w0t0p0:OTHER", sessionId: "OTHER", callerTty: "/dev/ttys001" } as IpcRequest;
+  assert.equal(resolveCallerPane(req, [other, mine])?.id, "MINE");
+  // no tty known: the claim still stands
+  assert.equal(resolveCallerPane({ ...req, callerTty: undefined } as IpcRequest, [other, mine])?.id, "OTHER");
+});
+
+test("SessionStart on a reused pane replaces the name: project name, else dropped", async () => {
+  const { refreshPaneName } = await import("../src/daemon/core-handlers.js");
+  const { resetSessionNamesCache } = await import("../src/core/persistence.js");
+  resetSessionNamesCache();
+  await setPersistentSessionName("PANE-1", "Jobs Matthias");
+  assert.equal(await refreshPaneName("PANE-1", "/ai/PAI", async () => "PAI"), "PAI");
+  assert.equal(getPersistentSessionName("PANE-1"), "PAI");
+  assert.equal(await refreshPaneName("PANE-1", "/nowhere", async () => undefined), undefined);
+  assert.equal(getPersistentSessionName("PANE-1"), undefined);
+});
