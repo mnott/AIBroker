@@ -76,3 +76,5 @@ Tests are governed: a test file stays only with evidence. (a) a real product bug
 | test/fixtures/agentish-traffic/chains.json | c | fixture for test/agentish-traffic.test.ts |
 | test/fixtures/agentish-traffic/invalid.jsonl | c | fixture for test/agentish-traffic.test.ts |
 | test/fixtures/agentish-traffic/valid.jsonl | c | fixture for test/agentish-traffic.test.ts |
+| test/linux/real-claude-guest.sh | c | guest half of vm-acceptance.sh --real-claude: drives real Claude Code in tmux by reading the pane (v0.61.0 Linux acceptance, fbc2360) |
+| test/linux/task-prompt.txt | c | fixture prompt consumed by test/linux/real-claude-guest.sh (v0.61.0 Linux acceptance, fbc2360) |
