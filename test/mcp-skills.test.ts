@@ -12,8 +12,8 @@ const SKILLS = [
 
 test("MCP server serves skills as resources and prompts over stdio", async () => {
   const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: ["dist/mcp/index.js"], // needs `npm run build` first
+    command: "npx",
+    args: ["tsx", "src/mcp/index.ts"], // run from source: no build needed
     env: { ...process.env, HOME: process.env.HOME ?? "" } as Record<string, string>,
   });
   const client = new Client({ name: "skill-test", version: "0" });
