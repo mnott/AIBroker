@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
 const SID = "99999999-2222-3333-4444-555555555555";
+const CALLER = "6EFB737B-5638-4B3D-AD7F-C35DF0404A0E";
 const NOW = new Date(2026, 9, 12, 20, 30, 0).getTime();
 const UNTIL = NOW + 4 * 3_600_000;
 const dir = join(homedir(), ".aibroker");
@@ -56,29 +57,28 @@ test("not re-armed over typed input, when paused, after until, or with the marke
 });
 
 test("agent off is refused with the message", async () => {
-  assert.equal(await M.refuseAgentManage("CaseLeaf", "off", {}, false, NOW), M.AGENT_REFUSAL);
-  assert.match(M.AGENT_REFUSAL, /^refused: only the operator ends or shortens a goal \(say "manage <session> off" yourself/);
-  assert.equal(await M.refuseAgentManage("CaseLeaf", "pause", {}, false, NOW), M.AGENT_REFUSAL);
-  assert.equal(await M.refuseAgentManage("CaseLeaf", "shift off", {}, false, NOW), M.AGENT_REFUSAL);
+  assert.equal(await M.refuseAgentManage("CaseLeaf", "off", {}, false, NOW, [CALLER]), M.AGENT_REFUSAL);
+  assert.match(M.AGENT_REFUSAL, /^refused: ending, pausing or shortening a goal needs the operator .*"unarm <session>"/);
+  assert.equal(await M.refuseAgentManage("CaseLeaf", "pause", {}, false, NOW, [CALLER]), M.AGENT_REFUSAL);
+  assert.equal(await M.refuseAgentManage("CaseLeaf", "shift off", {}, false, NOW, [CALLER]), M.AGENT_REFUSAL);
 });
 
-test("agent off with a valid token is accepted and the token is consumed", async () => {
-  M.writeOperatorToken("CaseLeaf", "off", NOW);
-  const file = join(dir, "operator-tokens", "caseleaf-off.json");
-  assert.ok(existsSync(file));
-  assert.equal(await M.refuseAgentManage("CaseLeaf", "off", {}, false, NOW + 1000), null);
-  assert.ok(!existsSync(file));
-  assert.equal(await M.refuseAgentManage("CaseLeaf", "off", {}, false, NOW + 2000), M.AGENT_REFUSAL);
+test("a fresh operator prompt to the calling session opens off/pause/shift-off for any target; stale or other session does not", async () => {
+  M.writeOperatorPrompt(CALLER, NOW);
+  for (const a of ["off", "pause", "shift off"]) {
+    assert.equal(await M.refuseAgentManage("CaseLeaf", a, {}, false, NOW + 1000, [CALLER]), null, a);
+    assert.equal(await M.refuseAgentManage("Somebody Else", a, {}, false, NOW + 1000, [CALLER]), null, a);
+  }
+  assert.equal(await M.refuseAgentManage("CaseLeaf", "off", {}, false, NOW + 1000, ["other-caller-uuid"]), M.AGENT_REFUSAL);
+  assert.equal(await M.refuseAgentManage("CaseLeaf", "off", {}, false, NOW + 1000, []), M.AGENT_REFUSAL);
+  assert.equal(await M.refuseAgentManage("CaseLeaf", "off", {}, false, NOW + 1000, [CALLER.slice(0, 8)]), null, "uuid prefix matches");
+  assert.equal(await M.refuseAgentManage("CaseLeaf", "off", {}, false, NOW + 11 * 60_000, [CALLER]), M.AGENT_REFUSAL, "stale > 10 min");
 });
 
-test("an expired token is refused", async () => {
-  M.writeOperatorToken("CaseLeaf", "off", NOW);
-  assert.equal(await M.refuseAgentManage("CaseLeaf", "off", {}, false, NOW + 6 * 60_000), M.AGENT_REFUSAL);
-});
-
-test("a token for another action does not open off", async () => {
-  M.writeOperatorToken("CaseLeaf", "pause", NOW);
-  assert.equal(await M.refuseAgentManage("CaseLeaf", "off", {}, false, NOW + 1000), M.AGENT_REFUSAL);
+test('"self"/"yourself" resolve to the caller, never another session', () => {
+  for (const w of [undefined, "", "self", "Self", "yourself", "myself"]) assert.equal(M.resolveManageTarget(w, "PAI-id"), "PAI-id", String(w));
+  assert.equal(M.resolveManageTarget("Jobs Matthias", "PAI-id"), "Jobs Matthias");
+  assert.equal(M.resolveManageTarget("self", undefined), null);
 });
 
 test("operator calls pass", async () => {
@@ -115,29 +115,31 @@ test("the CLI under an agent environment is not the operator", async () => {
 });
 
 const HOOK = join(process.cwd(), "hooks", "operator-manage-token.mjs");
-const runHook = (prompt: string) =>
-  spawnSync(process.execPath, [HOOK], { input: JSON.stringify({ prompt }), env: { ...process.env, HOME: homedir() }, encoding: "utf8" });
-const tokenFile = join(dir, "operator-tokens", "caseleaf-off.json");
+const promptFile = join(dir, "operator-prompts", "6efb737b-5638-4b3d-ad7f-c35df0404a0e.json");
+const runHookAs = (prompt: string, sessionId = CALLER) =>
+  spawnSync(process.execPath, [HOOK], { input: JSON.stringify({ prompt, session_id: sessionId }), env: { ...process.env, HOME: homedir(), ITERM_SESSION_ID: "", TERM_SESSION_ID: "" }, encoding: "utf8" });
 
-test("hook writes a token for a bare prompt, none for a [Session:X] prompt", async () => {
-  try { unlinkSync(tokenFile); } catch { /* none yet */ }
-  runHook("[Session:Other] please run manage CaseLeaf off");
-  assert.ok(!existsSync(tokenFile));
-  runHook("[Task] manage CaseLeaf off");
-  runHook("[Session:X] manage CaseLeaf off");
-  runHook("[PAILot] [Session:X] manage CaseLeaf off");
-  assert.ok(!existsSync(tokenFile));
-  for (const p of ["[PAILot] manage CaseLeaf off", "[PAILot:voice] manage CaseLeaf off.", "[telex:voice] manage CaseLeaf off"]) {
-    runHook(p);
-    assert.ok(existsSync(tokenFile), p);
-    unlinkSync(tokenFile);
+test("hook records any human prompt for the session, none for agent traffic", async () => {
+  try { unlinkSync(promptFile); } catch { /* none yet */ }
+  for (const p of ["[Session:Other] please run manage CaseLeaf off", "[Task] x", "[PAILot] [Session:X] unarm", "<task-notification>x", "   "]) {
+    runHookAs(p);
+    assert.ok(!existsSync(promptFile), p);
   }
-  runHook("manage CaseLeaf off");
-  assert.ok(existsSync(tokenFile));
-  const { expiresAt } = JSON.parse(readFileSync(tokenFile, "utf8"));
-  assert.ok(expiresAt > Date.now() && expiresAt <= Date.now() + 5 * 60_000);
-  // and the daemon side accepts exactly what the hook wrote
-  assert.equal(await M.refuseAgentManage("CaseLeaf", "off", {}, false), null);
+  const phrasings = [
+    "manage CaseLeaf off", "unarm yourself", "disarm", "stop the goal", "release yourself", "manage self off",
+    "Ziel beenden", "ok you can stop now.\nthanks for the work\nbye", "[PAILot] unarm CaseLeaf", "[telex:voice] stop managing PAI.",
+  ];
+  for (const p of phrasings) {
+    runHookAs(p);
+    assert.ok(existsSync(promptFile), p);
+    unlinkSync(promptFile);
+  }
+  runHookAs("anything");
+  const { at } = JSON.parse(readFileSync(promptFile, "utf8"));
+  assert.ok(Math.abs(at - Date.now()) < 10_000);
+  // and the daemon side accepts exactly what the hook wrote, only for that session
+  assert.equal(await M.refuseAgentManage("CaseLeaf", "off", {}, false, Date.now(), [CALLER]), null);
+  assert.equal(await M.refuseAgentManage("CaseLeaf", "off", {}, false, Date.now(), ["99999999-0000-0000-0000-000000000000"]), M.AGENT_REFUSAL);
 });
 
 test("armed text starts with the no-done-state prefix, within the line limit", async () => {

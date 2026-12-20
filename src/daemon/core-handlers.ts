@@ -2730,9 +2730,12 @@ export function registerCoreHandlers(
     const { handleManage, resolveManageTarget, refuseAgentManage } = await import("./manage.js");
     // "self" or omitted = the caller's own session, by its iTerm id — or, when
     // the caller could name itself no other way, PAI's session map (callerSelfId).
-    const target = resolveManageTarget(session, await callerSelfId(req));
+    const selfId = await callerSelfId(req);
+    const target = resolveManageTarget(session, selfId);
     if (!target) return { ok: false, error: "cannot tell which session is asking — name it" };
-    const refusal = await refuseAgentManage(target, arg ?? "", { until }, operator === true);
+    // The operator's proof is per CALLING session, whichever session the call targets.
+    const callerIds = [selfId, callerItermId(req), req.claudeSessionId].filter((x): x is string => !!x);
+    const refusal = await refuseAgentManage(target, arg ?? "", { until }, operator === true, Date.now(), callerIds);
     if (refusal) return { ok: false, error: refusal };
     const r = await handleManage(target, arg ?? "", { goal, until, every });
     return r.ok
