@@ -1526,7 +1526,7 @@ export function promptUnsentText(content: string): string | null {
  * "The hub has control": a managed session with a standing objective. Text on
  * its input line is, nearly always, Claude Code's own suggested next prompt
  * (ghost text), not something the operator typed — so it never holds the arm,
- * the nudge or the API retry. The line is cleared (Ctrl-U) and then typed over.
+ * the nudge or the API retry.
  * Unmanaged sessions keep the hold.
  */
 export function hubHasControl(m: Pick<ManagedSession, "objective">): boolean {
@@ -1539,39 +1539,35 @@ export function isSupervisedSession(sessionId: string): boolean {
   return !!m && hubHasControl(m);
 }
 
-/** Supervised typing: clear a non-empty input line with Ctrl-U (audited, first 80 chars), then type. */
-export async function typeOverInputLine(
+/**
+ * Type a nudge only onto an empty input line. Same gate as the arm
+ * (armDeferredByInput: a ghost suggestion counts as empty, real text defers):
+ * the operator's unsent text is never cleared, never typed over, and no
+ * keystroke is sent while it is there. Returns false when deferred.
+ */
+export async function typeNudge(
   m: ManagedSession,
   text: string,
-  deps: {
-    readLine: () => Promise<string | null>;
-    ctrlU: () => unknown;
-    type: (sessionId: string, text: string) => unknown;
-    sleep: (ms: number) => Promise<void>;
-  },
-  what = "typing",
+  deps: { deferred: () => Promise<boolean>; type: (sessionId: string, text: string) => unknown },
+  what = "nudge",
 ): Promise<boolean> {
-  const onLine = await deps.readLine();
-  if (onLine) {
-    note(m, `${what}: typed over input-line text "${onLine.slice(0, 80)}" (${onLine.length} chars) after Ctrl-U`);
-    await deps.ctrlU();
-    await deps.sleep(300);
-    const left = await deps.readLine();
-    if (left) {
-      note(m, `${what}: input line still holds "${left.slice(0, 80)}" after Ctrl-U — not typing`);
-      return false;
-    }
+  if (await deps.deferred()) {
+    note(m, `${what}: input line holds unsent text — not typing`);
+    return false;
   }
   await deps.type(m.sessionId, text);
   return true;
 }
 
-function realTypeOverDeps(m: ManagedSession) {
+function realNudgeDeps(m: ManagedSession) {
   return {
-    readLine: async () => promptUnsentText(await readPaneAsync(m.sessionId, { fresh: true })),
-    ctrlU: () => sendControlU(m.sessionId),
+    deferred: () => armDeferredByInput(m.sessionId, "nudge", {
+      readPane: () => readPaneAsync(m.sessionId, { fresh: true }),
+      deposit: () => {},
+      log: (t: string) => log(`[manage:${m.name}] ${t}`),
+      readStyled: () => captureSessionStyled(m.sessionId, 60),
+    }),
     type: (id: string, t: string) => typeIntoSession(id, t),
-    sleep,
   };
 }
 
@@ -5438,7 +5434,7 @@ async function tick(now = Date.now()): Promise<void> {
     }
     if (!reason && stopped && !m.paused && !over && stopNudgeDue(m, now, tickTranscript?.lastAt ?? null)) {
       // Marker still up but the turn ended on nothing: nudge (on the brief's interval when it has one), not at the lapse timer.
-      if (!await typeOverInputLine(m, NUDGE_TEXT, realTypeOverDeps(m), "nudge")) continue;
+      if (!await typeNudge(m, NUDGE_TEXT, realNudgeDeps(m))) continue;
       m.lastNudgeAt = now;
       note(m, `${STOPPED_REASON.replace("re-arming", "nudged to continue")}`);
       dirty = true;
@@ -5447,7 +5443,7 @@ async function tick(now = Date.now()): Promise<void> {
     if (!reason) {
       // Idle at an empty prompt past the `every` interval: a short nudge, not the full goal.
       if (nudgeDue(m, content, now, tickTranscript?.lastAt ?? null)) {
-        if (!await typeOverInputLine(m, NUDGE_TEXT, realTypeOverDeps(m), "nudge")) continue;
+        if (!await typeNudge(m, NUDGE_TEXT, realNudgeDeps(m))) continue;
         m.lastNudgeAt = now;
         note(m, `idle ${m.nudgeEveryMin}+ min at an empty prompt — nudged to continue`);
         dirty = true;

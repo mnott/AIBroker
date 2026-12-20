@@ -34,7 +34,7 @@ import { saveVoiceConfig, setSessionProject, setPersistentSessionName, getPersis
 import { voiceConfig, setVoiceConfig, activeItermSessionId, lastRoutedSessionId, getAibpBridge, depositToSessionMailbox, drainSessionMailbox, markMailboxShown, peekSessionMailbox, setAttachAlias, hasAttachAlias, mailboxKeys, rememberIdSession, claudeSessionOfId, registerMailboxWaiter, hasActiveWaiter, activeWaiters, registerChannelSubscriber, hasLiveChannel, dropChannelSubscriber, isChannelProven } from "../core/state.js";
 import { splitIntoChunks } from "../adapters/kokoro/media.js";
 import { stripMarkdown } from "../core/markdown.js";
-import { listPaiProjects, findPaiProject, launchPaiProject } from "./pai-projects.js";
+import { listPaiProjects, findPaiProject, launchPaiProject, sessionLabel } from "./pai-projects.js";
 import { readSessionContent, readAllSessionContent } from "./session-content.js";
 import { paneOpen } from "../adapters/iterm/pane-open.js";
 import { wakeAndConfirm } from "./deliver.js";
@@ -207,6 +207,35 @@ export function messagePreview(message: string): string {
 }
 
 /**
+ * A new Claude session took over a pane: the pane's display name is replaced.
+ * The name comes from the PAI project of the session's cwd (a human-given
+ * directory name first, see sessionLabel); with none, the previous occupant's
+ * name is dropped rather than left on a different session — never the tab title.
+ * A /Name typed later in the session overwrites it through rename as before.
+ * Returns the name now stored, or undefined.
+ */
+export async function refreshPaneName(
+  paneId: string,
+  cwd: string | undefined,
+  lookup: (cwd: string) => Promise<string | undefined> = projectNameForCwd,
+): Promise<string | undefined> {
+  const name = cwd ? await lookup(cwd).catch(() => undefined) : undefined;
+  if (name) {
+    const claim = await setPersistentSessionName(paneId, name);
+    if (claim.ok) return name;
+  }
+  removePersistentSessionName(paneId);
+  return undefined;
+}
+
+async function projectNameForCwd(cwd: string): Promise<string | undefined> {
+  const norm = (p: string) => p.replace(/\/+$/, "");
+  const projects = await listPaiProjects(true);
+  const hit = projects.find((p) => p.rootPath && norm(p.rootPath) === norm(cwd));
+  return hit ? sessionLabel(hit) : undefined;
+}
+
+/**
  * The pane a caller lives in.
  *
  * Precedence: a live pane OBSERVABLY attached to the caller's Claude session
@@ -221,7 +250,11 @@ export function messagePreview(message: string): string {
  * 2026-10-27: set_goal(self) armed PAI's tab while CaseLeaf sat in its own).
  * The attach viewer is observed now, so it is the fact; the env is a memory.
  */
-export function snapForCaller(id: string | undefined, claudeSessionId: string | undefined, snapshots: SessionSnapshot[]): SessionSnapshot | undefined {
+export function snapForCaller(id: string | undefined, claudeSessionId: string | undefined, snapshots: SessionSnapshot[], callerTty?: string): SessionSnapshot | undefined {
+  // The caller's own terminal outranks everything it merely claims: TERM_SESSION_ID
+  // survives a resume in another pane, the tty of the claude process does not.
+  const byTty = callerTty ? snapshots.find((s) => s.tty && s.tty === callerTty) : undefined;
+  if (byTty) return byTty;
   const own = id ? snapshots.find((s) => s.id === id) : undefined;
   const viewer = claudeSessionId ? snapshots.find((s) => s.attachUuid && sameClaudeSession(s.attachUuid, claudeSessionId)) : undefined;
   // The attach viewer outranks the env-claimed pane, live or not — the env can
@@ -238,7 +271,7 @@ export function snapForCaller(id: string | undefined, claudeSessionId: string | 
  * wrong tab); with no attach viewer, the claimed pane stands.
  */
 export function resolveCallerPane(req: IpcRequest, snapshots: SessionSnapshot[]): SessionSnapshot | undefined {
-  return snapForCaller(callerItermId(req), req.claudeSessionId, snapshots);
+  return snapForCaller(callerItermId(req), req.claudeSessionId, snapshots, req.callerTty);
 }
 
 /**
@@ -383,7 +416,9 @@ export function registerCoreHandlers(
     if (!pane) return { ok: false, error: `no terminal session on ${dev}` };
     dropSessionMemo();
     const r = recordSessionStart({ claudeSessionId, uid: pane.id, cwd });
-    return { ok: true, result: { sessionId: pane.id, ...r } };
+    const name = await refreshPaneName(pane.id, cwd);
+    dropSessionMemo();
+    return { ok: true, result: { sessionId: pane.id, name: name ?? null, ...r } };
   });
 
   server.on("sessions", async (_req) => {
@@ -403,7 +438,7 @@ export function registerCoreHandlers(
       const uid = paneSuffix(s.id);
       let best: { id: string; ts: number } | undefined;
       for (const [id, e] of Object.entries(paiMap)) {
-        if (e?.uid !== uid) continue;
+        if (paneSuffix(typeof e?.uid === "string" ? e.uid : undefined).toLowerCase() !== uid.toLowerCase()) continue;
         const ts = typeof e.ts === "number" ? e.ts : 0;
         if (!best || ts > best.ts) best = { id, ts };
       }
