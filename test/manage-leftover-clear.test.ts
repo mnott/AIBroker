@@ -81,3 +81,47 @@ test("typed text (styled read) defers, sends nothing but the single note after 1
   for (let i = 0; i < 5; i++) await armDeferredByInput("typed-S", "t", d);
   assert.deepEqual(notes, ["goal not re-armed: your input line has unsent text"]);
 });
+
+// Captured Claude Code layout: the input line sits between two rules with the
+// status lines BELOW it, not on the bottom screen line.
+const RULE = "─".repeat(60);
+const LAYOUT = (inner: string) =>
+  `● done\n\n${RULE}\n${ESC}[0m❯ ${inner}\n${RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n  ctx 12%  main`;
+
+test("input line is found between the rules, above the status lines", async () => {
+  const { inputLineIsGhost, promptUnsentText } = await import("../src/daemon/manage.js");
+  assert.equal(inputLineIsGhost(LAYOUT(`${ESC}[0;2mpush develop${ESC}[0m`)), true);
+  assert.equal(inputLineIsGhost(LAYOUT(`typed words${ESC}[0m`)), false);
+  assert.equal(inputLineIsGhost(LAYOUT("")), false);
+  // plain fallback: bare ❯ is empty, anything else is typed
+  assert.equal(promptUnsentText(LAYOUT("").replace(/\x1b\[[0-9;]*m/g, "")), null);
+  assert.equal(promptUnsentText(LAYOUT("   ").replace(/\x1b\[[0-9;]*m/g, "")), null);
+  assert.equal(promptUnsentText(LAYOUT("push develop").replace(/\x1b\[[0-9;]*m/g, "")), "push develop");
+});
+
+test("styled read unavailable: plain fallback defers typed, passes empty, still notes at 10", async () => {
+  const { armDeferredByInput } = await import("../src/daemon/manage.js");
+  const plain = (t: string) => LAYOUT(t).replace(/\x1b\[[0-9;]*m/g, "");
+  const notes: string[] = [];
+  const typed = { readPane: async () => plain("go ahead"), readStyled: async () => null, deposit: (t: string) => { notes.push(t); }, log: () => {} };
+  for (let i = 0; i < 12; i++) assert.equal(await armDeferredByInput("nostyle-S", "t", typed), true);
+  assert.equal(notes.length, 1);
+  const empty = { readPane: async () => plain(""), readStyled: async () => null, deposit: () => { throw new Error("no note"); }, log: () => {} };
+  assert.equal(await armDeferredByInput("nostyle-E", "t", empty), false);
+});
+
+test("iterm python resolution: env wins, login shell first, first importer wins, none -> null", async () => {
+  const { resolveItermPython, logItermStderr, resetItermErrorLog } = await import("../src/transport/iterm-styled.js");
+  const mk = (over: object = {}) => ({ env: {}, loginShellPython: () => "/login/python3", globDirs: () => ["/venv/a/python3", "/venv/b/python3"], hasIterm2: () => false, ...over });
+  assert.equal(resolveItermPython(mk({ env: { AIBROKER_ITERM_PYTHON: "/x/py" } })), "/x/py");
+  assert.equal(resolveItermPython(mk({ hasIterm2: (p: string) => p !== "/login/python3" })), "/venv/a/python3");
+  assert.equal(resolveItermPython(mk({ hasIterm2: (p: string) => p === "/login/python3" })), "/login/python3");
+  assert.equal(resolveItermPython(mk({ hasIterm2: (p: string) => p === "/venv/b/python3" })), "/venv/b/python3");
+  assert.equal(resolveItermPython(mk()), null);
+  resetItermErrorLog();
+  const said: string[] = [];
+  const err = "Traceback...\nModuleNotFoundError: No module named 'iterm2'\n";
+  logItermStderr(err, (t) => said.push(t));
+  logItermStderr(err, (t) => said.push(t));
+  assert.deepEqual(said, ["iTerm styled read failed: ModuleNotFoundError: No module named 'iterm2'"]);
+});

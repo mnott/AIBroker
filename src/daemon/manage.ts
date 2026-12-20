@@ -3789,6 +3789,9 @@ export async function armDeferredByInput(
     armInputDeferrals.delete(id);
     return false;
   }
+  // Styled read unavailable (null): the plain read above already decided the
+  // line holds text, so it counts as typed (defer) and the 10-tick note still
+  // fires. A bare "❯" + whitespace never reaches here (promptUnsentText null).
   const styled = d.readStyled ? await d.readStyled() : null;
   if (styled && inputLineIsGhost(styled)) {
     armInputDeferrals.delete(id);

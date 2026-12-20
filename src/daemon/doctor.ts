@@ -6,6 +6,7 @@
 
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { itermPython, ITERM_PY_MISSING } from "../transport/iterm-styled.js";
 import { transportPolicy } from "../transport/policy.js";
 import { WatcherClient } from "../ipc/client.js";
 import { DAEMON_SOCKET_PATH } from "./index.js";
@@ -21,12 +22,15 @@ export interface Check { level: Level; name: string; detail: string; fix?: strin
 export interface Probes {
   /** Does the daemon answer `ping` on its socket? */
   ping(): Promise<boolean>;
+  /** Interpreter that can import iterm2, or null (omit to skip the check). */
+  itermPython?(): string | null;
 }
 
 export const realProbes: Probes = {
   ping: async () => {
     try { await new WatcherClient(DAEMON_SOCKET_PATH).call_raw("ping", {}); return true; } catch { return false; }
   },
+  itermPython: () => itermPython(),
 };
 
 const mode = (p: string) => statSync(p).mode & 0o777;
@@ -59,6 +63,12 @@ export async function diagnose(s: Sys, probes: Probes): Promise<Check[]> {
   }
   const player = ["afplay", "paplay", "aplay", "ffplay"].find((p) => s.which(p));
   add(player ? "ok" : "warn", "audio player", player ?? "none of afplay/paplay/aplay/ffplay (optional)");
+
+  if (policy.allowIterm && probes.itermPython) {
+    const py = probes.itermPython();
+    if (py) add("ok", "iterm styled read", py);
+    else add("warn", "iterm styled read", ITERM_PY_MISSING, "pip install iterm2 (in a python3 on your login PATH), or set AIBROKER_ITERM_PYTHON");
+  }
 
   serviceChecks(s, add);
 
