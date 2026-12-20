@@ -45,7 +45,7 @@ import { clearAllPaiNames, findItermBundleIdImpostors } from "../adapters/iterm/
 import type { SessionSnapshot } from "../adapters/iterm/core.js";
 import { dropSessionMemo, snapshotAllSessions, typeIntoSession, setSessionTitle, itermViewerSessionId, aibrokerIdForPane, isClaudeSession, wasLastEnumerationReliable } from "../transport/sync-facade.js";
 import { sameClaudeSession } from "../core/claude-attach.js";
-import { findDaemonSession, recordDaemonSession, dropDaemonSession, listDaemonSessions, newestByName, DAEMON_NO_GOAL_CHANNEL } from "./daemon-sessions.js";
+import { findDaemonSession, recordDaemonSession, dropDaemonSession, listDaemonSessions, newestByName, armDaemonViaMailbox, DAEMON_NO_GOAL_CHANNEL } from "./daemon-sessions.js";
 import { resolveSelfSessionId, readPaiSessionMap, paneSuffix, recordSessionStart } from "./pai-session-map.js";
 import { readClaudeRegistry, isNativePeer } from "../core/native-peers.js";
 import { matchSession, matchAllSessions, resolveCallerSession, cwdMatches, displayName, labelOf, selfSendError } from "../core/session-match.js";
@@ -2816,7 +2816,13 @@ export function registerCoreHandlers(
     const selfId = await callerSelfId(req);
     const target = resolveManageTarget(session, selfId);
     if (!target) return { ok: false, error: "cannot tell which session is asking — name it" };
-    if (findDaemonSession(target)) return { ok: false, error: DAEMON_NO_GOAL_CHANNEL };
+    const daemonRefusalOrArm = (id: string) => {
+      if (arg === "supervise" && goal) {
+        return { ok: true as const, result: { message: armDaemonViaMailbox(id, goal, until, depositToSessionMailbox), managed: false } };
+      }
+      return { ok: false as const, error: DAEMON_NO_GOAL_CHANNEL };
+    };
+    if (findDaemonSession(target)) return daemonRefusalOrArm(target);
     // A name shared by a pane and a daemon-hosted session: the newer Claude session wins.
     const daemonNamed = newestByName(listDaemonSessions(), target);
     if (daemonNamed) {
@@ -2824,7 +2830,7 @@ export function registerCoreHandlers(
       const paneStart = paneEntry ? Math.max(0, ...Object.values(readPaiSessionMap() ?? {})
         .filter((e) => paneSuffix(typeof e?.uid === "string" ? e.uid : undefined).toLowerCase() === paneSuffix(paneEntry.id).toLowerCase())
         .map((e) => (typeof e.ts === "number" ? e.ts : 0))) : 0;
-      if (!paneEntry || daemonNamed.ts >= paneStart) return { ok: false, error: DAEMON_NO_GOAL_CHANNEL };
+      if (!paneEntry || daemonNamed.ts >= paneStart) return daemonRefusalOrArm(daemonNamed.sessionId);
     }
     // The operator's proof is per CALLING session, whichever session the call targets.
     const callerIds = [selfId, callerItermId(req), req.claudeSessionId].filter((x): x is string => !!x);
