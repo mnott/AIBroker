@@ -3782,30 +3782,38 @@ export async function tryExclusive<T>(busy: Set<string>, id: string, fn: () => P
  */
 export type ArmResult = "armed" | "failed" | "untyped" | "skipped";
 
-/** Clear the session's input line via clearInputResolving, logging and saving any leftover. */
-async function resolveInputLine(m: ManagedSession, idle: boolean): Promise<ClearResolution> {
-  const res = await clearInputResolving({
-    read: async () => promptUnsentText(await readPaneAsync(m.sessionId, { fresh: true })) ?? "",
-    sleep,
-    ctrlU: () => sendControlU(m.sessionId),
-    strongClear: () => sendStrongClear(m.sessionId, { escape: idle }),
-    backspaces: (n) => sendBackspaces(m.sessionId, n),
-    save: (text, how) => {
-      log(`[manage:${m.name}] leftover on input line (${how}): ${JSON.stringify(text)}`);
-      depositToSessionMailbox(m.sessionId, "aibroker-manage", `Leftover input-line text ${how} before arming: ${text}`);
-    },
-  });
-  if (res.empty && res.leftover !== undefined) {
-    if (res.how === "suggestion") {
-      note(m, `input line held only Claude Code's prompt suggestion ("${res.leftover.slice(0, 60)}") — treated as empty, typing replaces it`);
-    } else if (res.how === "submitted") {
-      note(m, `leftover submitted: "${res.leftover.slice(0, 60)}" (${res.leftover.length} chars, the operator's own draft)`);
-    } else {
-      note(m, `leftover deleted, saved to mailbox: "${res.leftover.slice(0, 60)}" (${res.leftover.length} chars)`);
-    }
-  }
-  return res;
+/** Consecutive arm ticks deferred per session because the input line held text. */
+const armInputDeferrals = new Map<string, number>();
+/** Deferred ticks after which one mailbox note is sent to the session. */
+export const ARM_INPUT_DEFER_NOTE_AFTER = 10;
+
+/** Count one deferred arm tick for the session; returns the running count. */
+export function deferArmForInput(id: string): number {
+  const n = (armInputDeferrals.get(id) ?? 0) + 1;
+  armInputDeferrals.set(id, n);
+  return n;
 }
+
+/**
+ * True when the input line holds text: the arm must not type and is deferred.
+ * Sends no keystroke ever. After ARM_INPUT_DEFER_NOTE_AFTER consecutive
+ * deferrals one mailbox note goes to the session instead of typing.
+ */
+export async function armDeferredByInput(
+  id: string,
+  reason: string,
+  d: { readPane: () => Promise<string>; deposit: (t: string) => void; log: (t: string) => void },
+): Promise<boolean> {
+  if (!promptUnsentText(await d.readPane())) {
+    armInputDeferrals.delete(id);
+    return false;
+  }
+  const n = deferArmForInput(id);
+  d.log(`input line busy, deferred (${n}x, ${reason})`);
+  if (n === ARM_INPUT_DEFER_NOTE_AFTER) d.deposit("operator text pending, goal not re-armed");
+  return true;
+}
+
 
 export async function arm(m: ManagedSession, reason: string): Promise<ArmResult> {
   const { text } = goalText(m);
@@ -3862,45 +3870,20 @@ export async function arm(m: ManagedSession, reason: string): Promise<ArmResult>
   const armIdleMs = Math.max(0, Date.now() - m.lastChangeAt);
   const armIdle = armIdleMs >= HANDOVER_IDLE_FLOOR_MS;
 
-  const onLine = promptUnsentText(await readPaneAsync(m.sessionId, { fresh: true }));
   inputLineTracking.delete(m.sessionId);
-  if (onLine) {
-    if (!leftoverMayRetry(m.sessionId, Date.now())) return "untyped";
-    note(m, `arm replaces the input line: clearing "${onLine.slice(0, 60)}" (${onLine.length} chars) before typing (${reason})`);
-    const res = await resolveInputLine(m, armIdle);
-    if (!res.empty) {
-      const fresh = leftoverFailed(m.sessionId, res.remaining, Date.now());
-      const msg = `an arm (${reason}) could NOT clear the input line even after Ctrl-U, End+Ctrl-U, Esc Esc and backspaces: ${res.remaining.length} chars survive ("${res.remaining.slice(0, 60)}") — not typing onto it, NOT armed; retrying with back-off`;
-      if (fresh) alert(m, msg); else note(m, msg);
-      return "untyped";
-    }
-    leftoverState.delete(m.sessionId);
-  }
+  // The operator's unsent text is never deleted or typed over (2026-12-20).
+  const gateDeps = {
+    readPane: () => readPaneAsync(m.sessionId, { fresh: true }),
+    deposit: (t: string) => { depositToSessionMailbox(m.sessionId, "aibroker-manage", t); },
+    log: (t: string) => log(`[manage:${m.name}] ${t}`),
+  };
+  if (await armDeferredByInput(m.sessionId, reason, gateDeps)) return "untyped";
   delete m.forcedArmHoldNotedAt;
 
-  // Last look, pane read fresh right before the paste (this also supplies the
-  // vim-mode check below): never paste onto a line that does not read empty.
-  // The operator rule is UNCONDITIONAL replacement, so this does not give up
-  // on the first sight of text: it clears again, and only a clear that fails
-  // a second time stops the arm.
-  let preTypePane = await readPaneAsync(m.sessionId, { fresh: true });
-  let onLineNow = promptUnsentText(preTypePane);
-  if (onLineNow) {
-    note(m, `arm: ${onLineNow.length} chars on the line just before typing — clearing again before the paste`);
-    const secondClear = await resolveInputLine(m, armIdle);
-    if (!secondClear.empty) {
-      const fresh = leftoverFailed(m.sessionId, secondClear.remaining, Date.now());
-      const msg = `an arm (${reason}) found ${onLineNow.length} chars on the input line just before typing ("${onLineNow.slice(0, 60)}") and ${secondClear.remaining.length} survive every clear — not pasting onto it, NOT armed`;
-      if (fresh) alert(m, msg); else note(m, msg);
-      return "untyped";
-    }
-    preTypePane = await readPaneAsync(m.sessionId, { fresh: true });
-    onLineNow = promptUnsentText(preTypePane);
-    if (onLineNow) {
-      alert(m, `an arm (${reason}) cleared the input line and it refilled with ${onLineNow.length} chars ("${onLineNow.slice(0, 60)}") just before the paste — not pasting onto it, NOT armed`);
-      return "untyped";
-    }
-  }
+  // Last look, fresh, right before the paste (also feeds the vim-mode check):
+  // text that appeared meanwhile is the operator's, so defer.
+  const preTypePane = await readPaneAsync(m.sessionId, { fresh: true });
+  if (await armDeferredByInput(m.sessionId, reason, { ...gateDeps, readPane: async () => preTypePane })) return "untyped";
 
   // TYPE, READ BACK, VERIFY, THEN CR. Never combined in one shot: a `/goal …`
   // line was observed folding in the terminal and landing as a pasted
