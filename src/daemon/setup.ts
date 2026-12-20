@@ -95,6 +95,7 @@ export interface HookSpec { event: string; matcher?: string; file: string }
  * advisor file and only means something on a PAI install.
  */
 export const HOOK_PLAN: HookSpec[] = [
+  { event: "SessionStart", file: "session-start.mjs" },
   { event: "UserPromptSubmit", file: "drain-mailbox.mjs" },
   { event: "UserPromptSubmit", file: "manage-hook.mjs" },
   { event: "UserPromptSubmit", file: "handover-due.mjs" },

@@ -125,3 +125,17 @@ test("iterm python resolution: env wins, login shell first, first importer wins,
   logItermStderr(err, (t) => said.push(t));
   assert.deepEqual(said, ["iTerm styled read failed: ModuleNotFoundError: No module named 'iterm2'"]);
 });
+
+test("pane reused by a resumed session: registry entry moves to the new session, old occupant dropped", async () => {
+  const { applySessionStart, paneSuffix } = await import("../src/daemon/pai-session-map.js");
+  const map: Record<string, any> = {
+    "81444430-old": { uid: "6EFB737B-AAAA", ts: 100, cwd: "/jobs" },
+    "91a36aae-prev": { uid: "0657E642-BBBB", ts: 90 },
+    "other-pane": { uid: "1111-CCCC", ts: 80 },
+  };
+  const removed = applySessionStart(map, { claudeSessionId: "5e5e5e5e-new", uid: "w0t0p0:6EFB737B-AAAA", cwd: "/ai/PAI", now: 500 });
+  assert.deepEqual(removed, ["81444430-old"]);
+  assert.deepEqual(map["5e5e5e5e-new"], { uid: "6EFB737B-AAAA", ts: 500, cwd: "/ai/PAI" });
+  assert.ok(map["91a36aae-prev"] && map["other-pane"]);
+  assert.equal(paneSuffix(map["5e5e5e5e-new"].uid), "6EFB737B-AAAA");
+});

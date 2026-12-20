@@ -201,3 +201,37 @@ async function knownUids(
     return []; // an enumeration that fails is an enumeration that found nothing confirmable
   }
 }
+
+/**
+ * A Claude session (new, resumed or forked) started in a pane: make the map say
+ * so. The pane's previous sessions are dropped — one pane, one live Claude — so
+ * the listing and "self" cannot keep pointing at the pane's earlier occupant.
+ * Pure on the map; returns the claude ids removed.
+ */
+export function applySessionStart(
+  map: PaiSessionMap,
+  s: { claudeSessionId: string; uid: string; cwd?: string; now: number },
+): string[] {
+  const uid = paneSuffix(s.uid);
+  const removed: string[] = [];
+  for (const [k, v] of Object.entries(map)) {
+    if (k.toLowerCase() === s.claudeSessionId.toLowerCase()) continue;
+    if (paneSuffix(typeof v?.uid === "string" ? v.uid : undefined).toLowerCase() === uid.toLowerCase()) {
+      delete map[k];
+      removed.push(k);
+    }
+  }
+  const prev = map[s.claudeSessionId] ?? {};
+  map[s.claudeSessionId] = { ...prev, uid, ts: s.now, ...(s.cwd ? { cwd: s.cwd } : {}) };
+  return removed;
+}
+
+/** Read-modify-write the map for a SessionStart; false when it cannot be written. */
+export function recordSessionStart(
+  s: { claudeSessionId: string; uid: string; cwd?: string; now?: number },
+  mapPath: string = paiSessionMapPath(),
+): { removed: string[]; written: boolean } {
+  const map = readPaiSessionMap(mapPath) ?? {};
+  const removed = applySessionStart(map, { ...s, now: s.now ?? Date.now() });
+  try { writeFileSync(mapPath, JSON.stringify(map)); return { removed, written: true }; } catch { return { removed, written: false }; }
+}

@@ -45,7 +45,7 @@ import { clearAllPaiNames, findItermBundleIdImpostors } from "../adapters/iterm/
 import type { SessionSnapshot } from "../adapters/iterm/core.js";
 import { dropSessionMemo, snapshotAllSessions, typeIntoSession, setSessionTitle, itermViewerSessionId, aibrokerIdForPane, isClaudeSession, wasLastEnumerationReliable } from "../transport/sync-facade.js";
 import { sameClaudeSession } from "../core/claude-attach.js";
-import { resolveSelfSessionId, readPaiSessionMap, paneSuffix } from "./pai-session-map.js";
+import { resolveSelfSessionId, readPaiSessionMap, paneSuffix, recordSessionStart } from "./pai-session-map.js";
 import { readClaudeRegistry, isNativePeer } from "../core/native-peers.js";
 import { matchSession, matchAllSessions, resolveCallerSession, cwdMatches, displayName, labelOf, selfSendError } from "../core/session-match.js";
 import { audit, noteInbound } from "./audit.js";
@@ -368,6 +368,23 @@ export function registerCoreHandlers(
   function displayLabelOf(s: SessionSnapshot): string {
     return s.paiName ? displayName(s.paiName, s.cwd) : (s.tabTitle ?? s.name);
   }
+
+  /**
+   * SessionStart hook: a new / resumed / forked Claude began in a terminal.
+   * The pane is found by its tty (the process's own terminal, never a cached
+   * title) and its registry entry is rewritten to this session, so the listing
+   * and session=self stop naming the pane's previous occupant.
+   */
+  server.on("session_start", async (req) => {
+    const { claudeSessionId, cwd, tty } = req.params as { claudeSessionId?: string; cwd?: string; tty?: string };
+    if (!claudeSessionId || !tty) return { ok: false, error: "claudeSessionId and tty required" };
+    const dev = tty.startsWith("/dev/") ? tty : `/dev/${tty}`;
+    const pane = (await listedSessions()).find((s) => s.tty === dev);
+    if (!pane) return { ok: false, error: `no terminal session on ${dev}` };
+    dropSessionMemo();
+    const r = recordSessionStart({ claudeSessionId, uid: pane.id, cwd });
+    return { ok: true, result: { sessionId: pane.id, ...r } };
+  });
 
   server.on("sessions", async (_req) => {
     // The shared discovery, which is also what the hybrid manager syncs from,
