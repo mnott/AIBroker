@@ -105,3 +105,32 @@ test("N retries of the same leftover alert exactly once, with back-off", () => {
   assert.equal(alerts, 1);
   assert.equal(leftoverFailed("S", "other text", now), true);
 });
+
+test("arm input-line gate: counts consecutive deferrals, mailbox note threshold is 10", async () => {
+  const { deferArmForInput, ARM_INPUT_DEFER_NOTE_AFTER } = await import("../src/daemon/manage.js");
+  let n = 0;
+  for (let i = 0; i < ARM_INPUT_DEFER_NOTE_AFTER; i++) n = deferArmForInput("gate-S");
+  assert.equal(ARM_INPUT_DEFER_NOTE_AFTER, 10);
+  assert.equal(n, 10);
+  assert.equal(deferArmForInput("gate-other"), 1);
+});
+
+const BOX = (typed: string) => `output\n${"─".repeat(40)}\n❯ ${typed}\n${"─".repeat(40)}\n  status`;
+
+test("arm gate: non-empty input line defers, sends no keystroke, notes the mailbox once at 10", async () => {
+  const { armDeferredByInput } = await import("../src/daemon/manage.js");
+  const sent: string[] = [];
+  const logs: string[] = [];
+  const d = { readPane: async () => BOX("go with option 1"), deposit: (t: string) => { sent.push(t); }, log: (t: string) => { logs.push(t); } };
+  for (let i = 0; i < 12; i++) assert.equal(await armDeferredByInput("busy-S", "t", d), true);
+  assert.ok(logs[0].includes("input line busy, deferred"));
+  assert.deepEqual(sent, ["operator text pending, goal not re-armed"]);
+});
+
+test("arm gate: empty input line proceeds and resets the streak", async () => {
+  const { armDeferredByInput, deferArmForInput } = await import("../src/daemon/manage.js");
+  deferArmForInput("empty-S");
+  const d = { readPane: async () => BOX(""), deposit: () => { throw new Error("no note"); }, log: () => {} };
+  assert.equal(await armDeferredByInput("empty-S", "t", d), false);
+  assert.equal(deferArmForInput("empty-S"), 1);
+});
