@@ -310,11 +310,13 @@ export class TmuxTransport implements SessionTransport {
   }
 
   /** capture — async: the tmux child is awaited, never spawnSync'd. */
-  async capture(id: string, lines?: number): Promise<string | null> {
+  async capture(id: string, lines?: number, styled = false): Promise<string | null> {
     const pane = await this.paneForAsync(id);
     if (pane == null) return null;
     // -J joins wrapped lines so a long line reads as one, not as fragments.
+    // -e keeps SGR escapes (dim/grey ghost text) for the styled read.
     const args = ["capture-pane", "-t", pane, "-p", "-J"];
+    if (styled) args.push("-e");
     if (lines && lines > 0) args.push("-S", `-${lines}`);
     return runTmuxAsync(args);
   }

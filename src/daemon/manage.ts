@@ -28,7 +28,7 @@ import { log } from "../core/log.js";
 import { setLagPhase } from "../core/event-loop-lag.js";
 import { timeCall } from "../core/call-timing.js";
 import { readSessionContent, readSessionContentAsync } from "./session-content.js";
-import { typeIntoSession, pasteTextIntoSession, sendControlU, sendStrongClear, sendBackspaces, sendEnterKey, escapeInputMode, wasLastEnumerationReliable } from "../transport/sync-facade.js";
+import { typeIntoSession, pasteTextIntoSession, sendControlU, sendStrongClear, sendEnterKey, escapeInputMode, wasLastEnumerationReliable, captureSessionStyled } from "../transport/sync-facade.js";
 import { findItermBundleIdImpostors, findItermBundleIdImpostorsAsync, runCaptureAsync } from "../adapters/iterm/core.js";
 import { processCwd, primeProcessCwd } from "../core/bins.js";
 import { parseAttachUuid, parseSessionIdArg } from "../core/claude-attach.js";
@@ -3631,77 +3631,6 @@ export function looksMachineTyped(text: string): boolean {
   return /^\s*(\/goal\b|\[Session:|\[Telex|\[Whazaa|\[PAILot|\[Mailbox|→ mailbox)/i.test(text);
 }
 
-export interface ClearResolveDeps {
-  read: () => Promise<string>;
-  sleep: (ms: number) => Promise<void>;
-  ctrlU: () => void | Promise<unknown>;
-  /** End + Ctrl-U (+ Esc Esc when the session is idle). */
-  strongClear: () => void | Promise<unknown>;
-  backspaces: (n: number) => void | Promise<unknown>;
-  /** Persist leftover text before it is submitted or deleted. */
-  save: (text: string, how: "deleted") => void;
-  delayMs?: number;
-}
-
-export type ClearResolution =
-  | { empty: true; how: "clean" | "ctrl-u" | "strong" | "submitted" | "deleted" | "suggestion"; leftover?: string }
-  | { empty: false; remaining: string };
-
-/**
- * Get the input line empty, no matter what: Ctrl-U x3, then the stronger
- * clear, and only if text STILL survives resolve it — save it, then submit it
- * (a human's own unsent draft) or delete it (machine text). Operator rule
- * 2026-11-27: a session must never sit unarmed all night behind a line a
- * Ctrl-U cannot clear (Capgemini, 425 identical alerts).
- */
-export async function clearInputResolving(d: ClearResolveDeps): Promise<ClearResolution> {
-  const delayMs = d.delayMs ?? CLEAR_VERIFY_READ_MS;
-  const first = await clearLineUntilEmpty({ send: () => void d.ctrlU(), read: d.read, sleep: d.sleep, delayMs });
-  if (first.cleared) return { empty: true, how: first.attempts ? "ctrl-u" : "clean" };
-
-  /**
-   * CLAUDE CODE'S PROMPT SUGGESTION IS NOT OPERATOR INPUT.
-   *
-   * CaseLeaf, 2026-11-29 03:00: "push develop" sat on the input line and every
-   * key failed to move it — Ctrl-U, End+Ctrl-U, Esc Esc, backspaces. It was not
-   * editable text at all: Claude Code shows a grey ghost suggestion on an EMPTY
-   * prompt, and no keystroke clears it. The manager read it as leftover input,
-   * refused to arm, and the goal stalled — while submitting it would have sent
-   * the suggestion as a real prompt.
-   *
-   * The test is behavioural, not cosmetic: real operator typing REACTS to an
-   * edit key (Ctrl-U kills from the cursor back), a suggestion does not. Text
-   * that survives EVERY clear unchanged — Ctrl-U x3, strong x2, and the final
-   * backspaces — is therefore classified here as suggestion-only and treated as
-   * an empty line: arm() types over it, which replaces the suggestion in
-   * Claude Code. Nothing is saved, nothing is submitted: submitting a ghost
-   * prompt is exactly what must never happen. Text that moves at any point
-   * keeps its normal resolution (saved + submitted / deleted).
-   */
-  const initial = first.remaining;
-  let left = initial;
-  for (let i = 0; i < 2 && left; i++) {
-    await d.strongClear();
-    await d.sleep(delayMs);
-    left = await d.read();
-  }
-  if (!left) return { empty: true, how: "strong" };
-  // Ctrl-U x3 and End+Ctrl-U / Esc Esc x2 did not change the text at all: no
-  // edit key moves it, so it is not editable input but Claude Code's grey
-  // prompt suggestion. Treat the line as empty; arm() types over it. Never
-  // saved, never submitted, no backspaces needed.
-  if (left === initial) return { empty: true, how: "suggestion", leftover: initial };
-  // The text reacted (changed) but is still there: real input. Delete it with
-  // backspaces after saving it. NEVER submit: Enter would send it as a prompt.
-  const leftover = left;
-  d.save(leftover, "deleted");
-  await d.backspaces(leftover.length + 20);
-  await d.sleep(delayMs);
-  left = await d.read();
-  if (!left) return { empty: true, how: "deleted", leftover };
-  return { empty: false, remaining: left };
-}
-
 /** Per session: the leftover last alerted about, and the retry back-off. */
 const leftoverState = new Map<string, { text: string; fails: number; nextTryAt: number }>();
 const recentAlerts = new Map<string, number>();
@@ -3794,23 +3723,80 @@ export function deferArmForInput(id: string): number {
   return n;
 }
 
+/** Strip ANSI escape sequences. */
+function stripAnsi(t: string): string {
+  return t.replace(/\x1b\[[0-9;:]*[A-Za-z]/g, "");
+}
+
 /**
- * True when the input line holds text: the arm must not type and is deferred.
- * Sends no keystroke ever. After ARM_INPUT_DEFER_NOTE_AFTER consecutive
- * deferrals one mailbox note goes to the session instead of typing.
+ * True when every visible character of the live input line in a STYLED pane
+ * capture (tmux `capture-pane -e`) is drawn dim/faint (SGR 2) or in a grey
+ * foreground (90, 38;5;238-250) — Claude Code's ghost suggestion on an empty
+ * prompt. Real typed text uses the default colour. False when there is no
+ * input text or any of it is normally styled.
+ */
+export function inputLineIsGhost(styled: string): boolean {
+  const lines = styled.split("\n");
+  for (let i = lines.length - 1; i >= 1; i--) {
+    if (!/^\s*[─—-]{10,}/.test(stripAnsi(lines[i - 1]))) continue;
+    const raw = lines[i];
+    const mark = stripAnsi(raw).match(/^\s*❯/);
+    if (!mark) continue;
+    let dim = false, grey = false, seenMark = false, any = false;
+    const re = /\x1b\[([0-9;:]*)m|\x1b\[[0-9;:]*[A-Za-ln-z]|([^\x1b])/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(raw))) {
+      if (m[2] === undefined && m[1] !== undefined) {
+        const codes = m[1] === "" ? ["0"] : m[1].split(/[;:]/);
+        for (let k = 0; k < codes.length; k++) {
+          const c = Number(codes[k]);
+          if (c === 0) { dim = false; grey = false; }
+          else if (c === 2) dim = true;
+          else if (c === 22) dim = false;
+          else if (c === 39) grey = false;
+          else if (c === 90) grey = true;
+          else if (c >= 30 && c <= 37) grey = false;
+          else if (c === 38) {
+            if (codes[k + 1] === "5") { const n = Number(codes[k + 2]); grey = n >= 238 && n <= 250 || n === 8; k += 2; }
+            else if (codes[k + 1] === "2") { const r = Number(codes[k + 2]), g = Number(codes[k + 3]), b = Number(codes[k + 4]); grey = Math.abs(r - g) < 12 && Math.abs(g - b) < 12 && r > 60 && r < 200; k += 4; }
+          }
+        }
+      } else if (m[2] !== undefined) {
+        if (!seenMark) { if (m[2] === "❯") seenMark = true; continue; }
+        if (m[2].trim() === "") continue;
+        any = true;
+        if (!(dim || grey)) return false;
+      }
+    }
+    return any;
+  }
+  return false;
+}
+
+/**
+ * True when the input line holds REAL typed text: the arm must not type and is
+ * deferred. Sends no keystroke ever. A ghost suggestion (dim/grey text, seen
+ * through `readStyled` where the transport can give styles) counts as an empty
+ * line. After ARM_INPUT_DEFER_NOTE_AFTER consecutive deferrals one mailbox
+ * note goes to the session per stretch.
  */
 export async function armDeferredByInput(
   id: string,
   reason: string,
-  d: { readPane: () => Promise<string>; deposit: (t: string) => void; log: (t: string) => void },
+  d: { readPane: () => Promise<string>; deposit: (t: string) => void; log: (t: string) => void; readStyled?: () => Promise<string | null> },
 ): Promise<boolean> {
   if (!promptUnsentText(await d.readPane())) {
     armInputDeferrals.delete(id);
     return false;
   }
+  const styled = d.readStyled ? await d.readStyled() : null;
+  if (styled && inputLineIsGhost(styled)) {
+    armInputDeferrals.delete(id);
+    return false;
+  }
   const n = deferArmForInput(id);
   d.log(`input line busy, deferred (${n}x, ${reason})`);
-  if (n === ARM_INPUT_DEFER_NOTE_AFTER) d.deposit("operator text pending, goal not re-armed");
+  if (n === ARM_INPUT_DEFER_NOTE_AFTER) d.deposit("goal not re-armed: your input line has unsent text");
   return true;
 }
 
@@ -3876,6 +3862,7 @@ export async function arm(m: ManagedSession, reason: string): Promise<ArmResult>
     readPane: () => readPaneAsync(m.sessionId, { fresh: true }),
     deposit: (t: string) => { depositToSessionMailbox(m.sessionId, "aibroker-manage", t); },
     log: (t: string) => log(`[manage:${m.name}] ${t}`),
+    readStyled: () => captureSessionStyled(m.sessionId, 60),
   };
   if (await armDeferredByInput(m.sessionId, reason, gateDeps)) return "untyped";
   delete m.forcedArmHoldNotedAt;

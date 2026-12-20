@@ -357,6 +357,16 @@ export async function captureSession(id: string, lines?: number): Promise<string
   return itermTransport.capture(id);
 }
 
+/**
+ * Capture with SGR attributes kept, so dim/grey ghost text can be told from
+ * typed text. tmux only: iTerm's scripting API exposes plain text, so iTerm
+ * sessions return null (callers treat that as "cannot tell").
+ */
+export async function captureSessionStyled(id: string, lines?: number): Promise<string | null> {
+  if (routeToTmux(id)) return tmuxTransport.capture(id, lines, true);
+  return null;
+}
+
 /** True when a foreground program (Claude) is running, not at a shell prompt. */
 export async function isClaudeRunningInSession(id: string): Promise<boolean> {
   if (routeToTmux(id)) return tmuxTransport.isBusy(id);
