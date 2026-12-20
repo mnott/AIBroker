@@ -41,6 +41,17 @@ export class SessionBackend implements Backend {
       return undefined;
     }
 
+    // A prompt typed while the pane is busy may reach the session without a
+    // UserPromptSubmit hook run; record the operator's word here as well.
+    // Agent/machine traffic ("[Session:…]", "[Task…]", "<…>") never counts.
+    const body = message.replace(/^\s*\[(?:PAILot|Whazaa|Telex)(?::(?:voice|meeting))?\]\s*/i, "");
+    if (body.trim() && !/^\s*[[<]/.test(body)) {
+      try {
+        const { writeOperatorPrompt } = await import("../../daemon/manage.js");
+        writeOperatorPrompt(targetItermId);
+      } catch (e) { log(`SessionBackend: operator-prompt marker failed: ${e}`); }
+    }
+
     const ok = await typeIntoSession(targetItermId, message);
     if (!ok) {
       log(`SessionBackend: failed to type into session ${targetItermId}`);

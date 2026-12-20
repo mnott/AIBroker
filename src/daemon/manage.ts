@@ -2979,7 +2979,7 @@ export function parseShift(
 /** "self" or omitted means the caller's own session; anything else is taken as given. */
 export function resolveManageTarget(session: string | undefined, callerId: string | undefined): string | null {
   const s = (session ?? "").trim();
-  return !s || s.toLowerCase() === "self" ? (callerId ?? null) : s;
+  return !s || /^(self|yourself|myself|me|this|here)$/i.test(s) ? (callerId ?? null) : s;
 }
 
 /** Put goal / until / every on a managed entry; the screen is never granted by supervise. */
@@ -3029,35 +3029,39 @@ export function queueInstruction(m: ManagedSession, instruction: string): void {
 // ── only the operator ends or shortens a goal ────────────────────────────────
 
 export const AGENT_REFUSAL =
-  'refused: only the operator ends or shortens a goal (say "manage <session> off" yourself in a session, or run it from your own terminal)';
-const TOKEN_TTL_MS = 5 * 60_000;
+  'refused: ending, pausing or shortening a goal needs the operator to have said so to THIS session in the last 10 minutes — ask them in plain words (e.g. "unarm <session>"), then retry; or run it from your own terminal';
+const PROMPT_TTL_MS = 10 * 60_000;
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-const tokenDir = () => join(homedir(), ".aibroker", "operator-tokens");
+const promptDir = () => join(homedir(), ".aibroker", "operator-prompts");
 
-/** Written by hooks/operator-manage-token.mjs from the operator's own typed prompt. */
-export function writeOperatorToken(session: string, action: string, now = Date.now()): void {
-  mkdirSync(tokenDir(), { recursive: true, mode: 0o700 });
-  writeFileSync(join(tokenDir(), `${slug(session)}-${action}.json`), JSON.stringify({ expiresAt: now + TOKEN_TTL_MS }), { mode: 0o600 });
+/** Written by hooks/operator-manage-token.mjs for every prompt the human typed. */
+export function writeOperatorPrompt(callerId: string, now = Date.now()): void {
+  mkdirSync(promptDir(), { recursive: true, mode: 0o700 });
+  writeFileSync(join(promptDir(), `${slug(callerId)}.json`), JSON.stringify({ at: now }), { mode: 0o600 });
 }
 
-/** One-shot: the file is removed whether or not it was still valid. */
-function consumeToken(sessions: string[], action: string, now: number): boolean {
-  let ok = false;
-  for (const s of new Set(sessions.map(slug).filter(Boolean))) {
-    const file = join(tokenDir(), `${s}-${action}.json`);
+/** True when a human prompt reached one of the caller's identities within the TTL (uuid prefixes match from 8 chars). */
+export function hasFreshOperatorPrompt(callerIds: string[], now: number): boolean {
+  const ids = callerIds.map(slug).filter(Boolean);
+  let files: string[] = [];
+  try { files = readdirSync(promptDir()); } catch { return false; }
+  for (const f of files) {
+    const key = f.replace(/\.json$/, "");
+    if (!ids.some((id) => id === key || (Math.min(id.length, key.length) >= 8 && (id.startsWith(key) || key.startsWith(id))))) continue;
     try {
-      ok = (JSON.parse(readFileSync(file, "utf8")) as { expiresAt?: number }).expiresAt! > now || ok;
-      unlinkSync(file);
-    } catch { /* no token under this name */ }
+      const at = (JSON.parse(readFileSync(join(promptDir(), f), "utf8")) as { at?: number }).at;
+      if (typeof at === "number" && now - at < PROMPT_TTL_MS && at <= now + 60_000) return true;
+    } catch { /* unreadable marker */ }
   }
-  return ok;
+  return false;
 }
 
 /**
- * Agents cannot end or shorten a goal. Returns the refusal, or null when the
- * call may go ahead. `operator` is set only by the CLI (outside any agent
- * environment) and by the prompt hook; otherwise a one-shot token written from
- * the operator's typed prompt is required.
+ * Agents cannot end or shorten a goal on their own say-so. Returns the refusal,
+ * or null when the call may go ahead. `operator` is set only by the CLI
+ * (outside any agent environment); otherwise the CALLING session must have
+ * received a human-typed prompt within the last 10 minutes (the prompt hook
+ * records it; the target may be the caller or any named session).
  * ponytail: a process that writes the daemon socket directly can still claim
  * `operator`; the socket is local-user trust, tighten with a peer credential.
  */
@@ -3067,18 +3071,18 @@ export async function refuseAgentManage(
   opts: { until?: string },
   operator: boolean,
   now = Date.now(),
+  callerIds: string[] = [],
 ): Promise<string | null> {
   if (operator) return null;
   const arg = rawArg.trim().toLowerCase();
   const resolved = await resolveSession(sessionIdOrName);
   const cur = resolved ? state[resolved.sessionId]?.shift?.until : undefined;
-  const names = [sessionIdOrName, resolved?.name ?? ""];
 
   const ending =
     /^(off|stop)$/.test(arg) ? "off" :
     arg === "pause" ? "pause" :
     /^shift\s+(off|stop|end|stand down)\b/.test(arg) ? "shift-off" : null;
-  if (ending) return consumeToken(names, ending, now) ? null : AGENT_REFUSAL;
+  if (ending) return hasFreshOperatorPrompt(callerIds, now) ? null : AGENT_REFUSAL;
 
   const shift = arg.match(/^shift\b\s*([\s\S]*)$/);
   const next = shift ? now + parseShift(shift[1], new Date(now)).hours * 3_600_000 : opts.until ? parseUntilSpec(opts.until, new Date(now)) : null;
