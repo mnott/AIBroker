@@ -45,6 +45,7 @@ import { clearAllPaiNames, findItermBundleIdImpostors } from "../adapters/iterm/
 import type { SessionSnapshot } from "../adapters/iterm/core.js";
 import { dropSessionMemo, snapshotAllSessions, typeIntoSession, setSessionTitle, itermViewerSessionId, aibrokerIdForPane, isClaudeSession, wasLastEnumerationReliable } from "../transport/sync-facade.js";
 import { sameClaudeSession } from "../core/claude-attach.js";
+import { findDaemonSession, recordDaemonSession, dropDaemonSession, listDaemonSessions, newestByName, DAEMON_NO_GOAL_CHANNEL } from "./daemon-sessions.js";
 import { resolveSelfSessionId, readPaiSessionMap, paneSuffix, recordSessionStart } from "./pai-session-map.js";
 import { readClaudeRegistry, isNativePeer } from "../core/native-peers.js";
 import { matchSession, matchAllSessions, resolveCallerSession, cwdMatches, displayName, labelOf, selfSendError } from "../core/session-match.js";
@@ -228,7 +229,7 @@ export async function refreshPaneName(
   return undefined;
 }
 
-async function projectNameForCwd(cwd: string): Promise<string | undefined> {
+export async function projectNameForCwd(cwd: string): Promise<string | undefined> {
   const norm = (p: string) => p.replace(/\/+$/, "");
   const projects = await listPaiProjects(true);
   const hit = projects.find((p) => p.rootPath && norm(p.rootPath) === norm(cwd));
@@ -250,7 +251,7 @@ async function projectNameForCwd(cwd: string): Promise<string | undefined> {
  * 2026-10-27: set_goal(self) armed PAI's tab while CaseLeaf sat in its own).
  * The attach viewer is observed now, so it is the fact; the env is a memory.
  */
-export function snapForCaller(id: string | undefined, claudeSessionId: string | undefined, snapshots: SessionSnapshot[], callerTty?: string): SessionSnapshot | undefined {
+export function snapForCaller(id: string | undefined, claudeSessionId: string | undefined, snapshots: SessionSnapshot[], callerTty?: string, daemonHosted = false): SessionSnapshot | undefined {
   // The caller's own terminal outranks everything it merely claims: TERM_SESSION_ID
   // survives a resume in another pane, the tty of the claude process does not.
   const byTty = callerTty ? snapshots.find((s) => s.tty && s.tty === callerTty) : undefined;
@@ -260,7 +261,9 @@ export function snapForCaller(id: string | undefined, claudeSessionId: string | 
   // The attach viewer outranks the env-claimed pane, live or not — the env can
   // name the tab that spawned the daemon, the viewer is where the session is.
   if (viewer) return viewer;
-  return own;
+  // A daemon-hosted session has no pane of its own: the env id it carries is the
+  // starter's, never an answer.
+  return daemonHosted ? undefined : own;
 }
 
 /**
@@ -271,7 +274,7 @@ export function snapForCaller(id: string | undefined, claudeSessionId: string | 
  * wrong tab); with no attach viewer, the claimed pane stands.
  */
 export function resolveCallerPane(req: IpcRequest, snapshots: SessionSnapshot[]): SessionSnapshot | undefined {
-  return snapForCaller(callerItermId(req), req.claudeSessionId, snapshots, req.callerTty);
+  return snapForCaller(callerItermId(req), req.claudeSessionId, snapshots, req.callerTty, !!findDaemonSession(req.claudeSessionId));
 }
 
 /**
@@ -293,6 +296,9 @@ export async function callerSelfId(req: IpcRequest, snapshots?: SessionSnapshot[
   snapshots ??= await snapshotAllSessions();
   const pane = resolveCallerPane(req, snapshots)?.id;
   if (pane) return pane;
+  // Hosted by the Claude background daemon: its own registry entry, never the
+  // TERM_SESSION_ID inherited from the pane that started the daemon.
+  if (req.claudeSessionId && findDaemonSession(req.claudeSessionId)) return req.claudeSessionId;
   const claimed = callerItermId(req);
   if (claimed && claimed !== UNKNOWN_SESSION_ID) return claimed;
   const resolved = await resolveSelfSessionId({
@@ -409,11 +415,19 @@ export function registerCoreHandlers(
    * and session=self stop naming the pane's previous occupant.
    */
   server.on("session_start", async (req) => {
-    const { claudeSessionId, cwd, tty } = req.params as { claudeSessionId?: string; cwd?: string; tty?: string };
-    if (!claudeSessionId || !tty) return { ok: false, error: "claudeSessionId and tty required" };
+    const { claudeSessionId, cwd, tty: rawTty } = req.params as { claudeSessionId?: string; cwd?: string; tty?: string };
+    if (!claudeSessionId) return { ok: false, error: "claudeSessionId required" };
+    const tty = rawTty || "??";
     const dev = tty.startsWith("/dev/") ? tty : `/dev/${tty}`;
-    const pane = (await listedSessions()).find((s) => s.tty === dev);
-    if (!pane) return { ok: false, error: `no terminal session on ${dev}` };
+    const pane = tty === "??" ? undefined : (await listedSessions()).find((s) => s.tty === dev);
+    if (!pane) {
+      // Not an iTerm/tmux terminal: a session hosted by the Claude background
+      // daemon on its own pty. Register it under its own id.
+      const name = cwd ? await projectNameForCwd(cwd).catch(() => undefined) : undefined;
+      const entry = recordDaemonSession({ claudeSessionId, cwd, name });
+      return { ok: true, result: { sessionId: entry.sessionId, name: name ?? null, kind: entry.kind, transport: entry.transport } };
+    }
+    dropDaemonSession(claudeSessionId);
     dropSessionMemo();
     const r = recordSessionStart({ claudeSessionId, uid: pane.id, cwd });
     const name = await refreshPaneName(pane.id, cwd);
@@ -475,6 +489,23 @@ export function registerCoreHandlers(
     });
     // A failed osascript enumeration reads identically to a truly empty
     // machine unless this says otherwise — see wasLastEnumerationReliable().
+    for (const d of listDaemonSessions()) {
+      sessions.push({
+        index: sessions.length + 1,
+        sessionId: d.sessionId,
+        name: d.name ?? d.sessionId.slice(0, 8),
+        tabTitle: undefined,
+        paiName: d.name,
+        atPrompt: false,
+        transport: d.transport,
+        cwd: d.cwd ?? null,
+        kind: d.kind,
+        sessionKind: "claude-code",
+        claudeSessionId: d.sessionId,
+        native: false,
+        active: false,
+      } as unknown as (typeof sessions)[number]);
+    }
     const enumerationFailed = !wasLastEnumerationReliable();
     let enumerationDetail: string | undefined;
     if (enumerationFailed) {
@@ -2785,6 +2816,16 @@ export function registerCoreHandlers(
     const selfId = await callerSelfId(req);
     const target = resolveManageTarget(session, selfId);
     if (!target) return { ok: false, error: "cannot tell which session is asking — name it" };
+    if (findDaemonSession(target)) return { ok: false, error: DAEMON_NO_GOAL_CHANNEL };
+    // A name shared by a pane and a daemon-hosted session: the newer Claude session wins.
+    const daemonNamed = newestByName(listDaemonSessions(), target);
+    if (daemonNamed) {
+      const paneEntry = (await listedSessions()).find((p) => (p.paiName ?? "").toLowerCase() === target.toLowerCase());
+      const paneStart = paneEntry ? Math.max(0, ...Object.values(readPaiSessionMap() ?? {})
+        .filter((e) => paneSuffix(typeof e?.uid === "string" ? e.uid : undefined).toLowerCase() === paneSuffix(paneEntry.id).toLowerCase())
+        .map((e) => (typeof e.ts === "number" ? e.ts : 0))) : 0;
+      if (!paneEntry || daemonNamed.ts >= paneStart) return { ok: false, error: DAEMON_NO_GOAL_CHANNEL };
+    }
     // The operator's proof is per CALLING session, whichever session the call targets.
     const callerIds = [selfId, callerItermId(req), req.claudeSessionId].filter((x): x is string => !!x);
     const refusal = await refuseAgentManage(target, arg ?? "", { until }, operator === true, Date.now(), callerIds);

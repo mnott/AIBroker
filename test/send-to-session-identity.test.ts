@@ -988,3 +988,38 @@ test("send_to_session to a channel-live target that never confirms falls back to
     (await import("../src/transport/sync-facade.js")).invalidateReadyCache(); // no stale shell verdict for later tests
   }
 }));
+
+// ── D) Daemon-hosted Claude sessions (fixture: live chain 2026-12-20) ───────
+// Session aae0885d runs on pty ttys013 under `claude --bg-pty-host …/pty/<id>.sock`,
+// inheriting TERM_SESSION_ID of the "Jobs Matthias" pane (ttys001).
+const ds = await import("../src/daemon/daemon-sessions.js");
+const { snapForCaller } = await import("../src/daemon/core-handlers.js");
+const DAEMON_SID = "aae0885d-1942-410d-aa35-d47ec8a031f1";
+const jobsPane = { id: "6EFB737B-0000-0000-0000-000000000001", tty: "/dev/ttys001" } as unknown as SessionSnapshot;
+
+test("daemon: bg-pty-host socket name yields the claude session id", () => {
+  assert.equal(ds.sessionIdFromPtySocket(`/tmp/cc-daemon-501/2f052e63/pty/${DAEMON_SID}.sock`), DAEMON_SID);
+  assert.equal(ds.sessionIdFromPtySocket("/tmp/x.sock"), undefined);
+});
+
+test("daemon: registry records kind claude-daemon / transport daemon, drops on pane resume", () => {
+  const path = join(scratch, "ds.json");
+  ds.recordDaemonSession({ claudeSessionId: DAEMON_SID, cwd: "/p/PAI", name: "PAI", now: 5 }, path);
+  const e = ds.findDaemonSession(DAEMON_SID, path)!;
+  assert.equal(e.kind, "claude-daemon");
+  assert.equal(e.transport, "daemon");
+  assert.equal(ds.listDaemonSessions(path).length, 1);
+  ds.dropDaemonSession(DAEMON_SID, path);
+  assert.equal(ds.findDaemonSession(DAEMON_SID, path), undefined);
+});
+
+test("daemon: self of a daemon-hosted caller is never the inherited env pane", () => {
+  assert.equal(snapForCaller(jobsPane.id, DAEMON_SID, [jobsPane], "/dev/ttys013", false)?.id, jobsPane.id, "unregistered keeps old behaviour");
+  assert.equal(snapForCaller(jobsPane.id, DAEMON_SID, [jobsPane], "/dev/ttys013", true), undefined);
+  assert.equal(snapForCaller("other", DAEMON_SID, [jobsPane], "/dev/ttys001", true)?.id, jobsPane.id, "pane tty still wins");
+});
+
+test("daemon: shared name resolves to the newest claude session", () => {
+  const list = [{ name: "PAI", ts: 1 }, { name: "PAI", ts: 9 }, { name: "Other", ts: 20 }];
+  assert.equal(ds.newestByName(list, "pai")?.ts, 9);
+});
