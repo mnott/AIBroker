@@ -64,6 +64,9 @@ test("ghost-only input line (dim / grey) counts as empty: arm proceeds, no note"
   assert.equal(inputLineIsGhost(STYLED(`${ESC}[38;5;244mpush develop${ESC}[0m`)), true);
   assert.equal(inputLineIsGhost(TYPED), false);
   assert.equal(inputLineIsGhost(STYLED(`typed ${ESC}[2mghost${ESC}[22m`)), false);
+  // iTerm Python reader format: SGR reset+attrs per run, rstrip'd, trailing reset
+  assert.equal(inputLineIsGhost(`out\n${"─".repeat(40)}\n${ESC}[0m❯ ${ESC}[0;2mpush develop${ESC}[0m\n${"─".repeat(40)}`), true);
+  assert.equal(inputLineIsGhost(`out\n${"─".repeat(40)}\n${ESC}[0m❯ abc${ESC}[0m\n${"─".repeat(40)}`), false);
   const d = { readPane: async () => BOX("push develop"), readStyled: async () => GHOST, deposit: () => { throw new Error("no note"); }, log: () => {} };
   for (let i = 0; i < 12; i++) assert.equal(await armDeferredByInput("ghost-S", "t", d), false);
 });
