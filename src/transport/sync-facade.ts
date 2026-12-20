@@ -34,6 +34,7 @@
 import * as realIterm from "../adapters/iterm/core.js";
 import type { SessionSnapshot } from "../adapters/iterm/core.js";
 import { ItermTransport } from "./iterm.js";
+import { captureItermStyled } from "./iterm-styled.js";
 import { TmuxTransport } from "./tmux.js";
 import type { ManagedSession } from "./session-transport.js";
 import { isClaudeReady, isClaudeTitleIdle, isClaudeFrameIdle } from "./screen.js";
@@ -355,6 +356,16 @@ export async function isClaudeSession(id: string): Promise<boolean> {
 export async function captureSession(id: string, lines?: number): Promise<string | null> {
   if (routeToTmux(id)) return tmuxTransport.capture(id, lines);
   return itermTransport.capture(id);
+}
+
+/**
+ * Capture with SGR attributes kept, so dim/grey ghost text can be told from
+ * typed text. tmux via capture-pane -e; iTerm via the iTerm2 Python API
+ * (null when unavailable: callers treat that as "cannot tell").
+ */
+export async function captureSessionStyled(id: string, lines?: number): Promise<string | null> {
+  if (routeToTmux(id)) return tmuxTransport.capture(id, lines, true);
+  return captureItermStyled(id, lines);
 }
 
 /** True when a foreground program (Claude) is running, not at a shell prompt. */
