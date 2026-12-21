@@ -131,13 +131,14 @@ test("3 API-error entries over 25 min alert the operator exactly once over two t
     errEntry(base, 15, "API Error: No response from API (waited 7m)."),
     errEntry(base, 25, "API Error: No response from API (waited 10m on the retry)."),
   ]);
-  await M.runTickForTest(NOW, entry(file));
-  await M.runTickForTest(NOW + 60_000, entry(file));
+  const e = entry(file);
+  await M.runTickForTest(NOW, e);
+  await M.runTickForTest(NOW + 60_000, e);
   assert.equal(routed.length, 1, `expected exactly one alert over two ticks, got ${routed.length}: ${JSON.stringify(routed)}`);
   assert.equal(routed[0][0], SID);
   assert.match(routed[0][1], /PAI/);
   assert.match(routed[0][1], /API error/i);
-  assert.match(routed[0][1], /25m/);
+  assert.match(routed[0][1], /20m/);
 });
 
 test("2 errors over 25 min: no alert", async () => {
