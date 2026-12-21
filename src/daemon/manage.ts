@@ -20,11 +20,12 @@
  * says what it did. Everything requiring judgement stays with the person.
  */
 
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, unlinkSync, chmodSync, openSync, readSync, closeSync, fstatSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, unlinkSync, renameSync, chmodSync, openSync, readSync, closeSync, fstatSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { log } from "../core/log.js";
+import { getPersistentSessionName } from "../core/persistence.js";
 import { setLagPhase } from "../core/event-loop-lag.js";
 import { timeCall } from "../core/call-timing.js";
 import { readSessionContent, readSessionContentAsync } from "./session-content.js";
@@ -1934,39 +1935,65 @@ export async function managerReportText(managed: ManagedSession[] = Object.value
  * knows the name. Both have to land on the same record.
  */
 export async function resolveSession(idOrName: string): Promise<{ sessionId: string; name: string } | null> {
+  return (await resolveSessionDetailed(idOrName)).resolved;
+}
+
+/** Why-not for a name: the sessions whose name merely CONTAINS it, never picked. */
+export async function resolveSessionDetailed(idOrName: string): Promise<{ resolved: { sessionId: string; name: string } | null; near: string[] }> {
   const live = await discoverLiveSessions();
   // The terminal's own id may arrive as "w3t1p0:UUID"; the pane is the UUID.
   const id = idOrName.includes(":") ? (idOrName.split(":").pop() ?? idOrName) : idOrName;
   const byId = live.find((s) => s.id === id || s.aibrokerId === id);
-  if (byId) return { sessionId: byId.id, name: byId.paiName ?? byId.name ?? id };
+  if (byId) return { resolved: { sessionId: byId.id, name: byId.paiName ?? byId.name ?? id }, near: [] };
+  const r = pickSessionByName(live, idOrName, new Set(Object.keys(loadState())));
+  return { resolved: r.pick ? { sessionId: r.pick.id, name: r.pick.paiName ?? r.pick.name ?? idOrName } : null, near: r.near };
+}
+
+/**
+ * Name lookup for control commands (manage off/start, set_goal): an EXACT,
+ * case-insensitive match on the chosen name or the pane title. A name that only
+ * partly matches other sessions is never resolved — `manage "MDF - Webseiten"
+ * off` once hit a different session whose title merely contained it. Those are
+ * returned as `near` so the refusal can list the candidates.
+ *
+ * A session already under management wins among exact matches: pane titles are
+ * not unique, and a plain shell in the project directory carries the same one.
+ */
+export function pickSessionByName<S extends { id: string; name?: string | null; paiName?: string | null }>(
+  live: S[],
+  idOrName: string,
+  managed: Set<string>,
+): { pick: S | undefined; near: string[] } {
   const needle = idOrName.toLowerCase();
-  const exact = (s: { paiName?: string | null }) => (s.paiName ?? "").toLowerCase() === needle;
-  const loose = (s: { name?: string | null }) => (s.name ?? "").toLowerCase().includes(needle);
-
-  /*
-   * A SESSION ALREADY UNDER MANAGEMENT WINS.
-   *
-   * The loose match is on the pane title, and pane titles are not unique: a
-   * plain shell opened in the project directory carries the project's name too.
-   * One appeared beside a managed session and was matched first — `status`
-   * answered "not being managed", which is true of that pane and says nothing
-   * about the session anybody meant. The next step would have been worse:
-   * arming types a goal at whatever was resolved, and a goal typed at a shell
-   * prompt runs as shell commands.
-   *
-   * Being managed is the strongest evidence available about which pane was
-   * meant, because somebody said so explicitly, by id, at some point.
-   */
-  const managed = new Set(Object.keys(loadState()));
-  const candidates = live.filter((s) => exact(s) || loose(s));
+  const exactOf = (s: S) => (s.paiName ?? "").toLowerCase() === needle || (s.name ?? "").toLowerCase() === needle;
+  const exactHits = live.filter(exactOf);
   const pick =
-    candidates.find((s) => managed.has(s.id) && exact(s)) ??
-    candidates.find((s) => managed.has(s.id)) ??
-    candidates.find(exact) ??
-    candidates[0];
+    exactHits.find((s) => managed.has(s.id) && (s.paiName ?? "").toLowerCase() === needle) ??
+    exactHits.find((s) => managed.has(s.id)) ??
+    exactHits.find((s) => (s.paiName ?? "").toLowerCase() === needle) ??
+    exactHits[0];
+  const near = pick ? [] : live
+    .filter((s) => `${s.paiName ?? ""}\n${s.name ?? ""}`.toLowerCase().includes(needle))
+    .map((s) => `"${s.paiName ?? s.name ?? s.id}" (${s.id})`);
+  return { pick, near };
+}
 
-  if (pick) return { sessionId: pick.id, name: pick.paiName ?? pick.name ?? idOrName };
-  return null;
+/**
+ * A managed session was renamed: follow it. The recorded name in managers.json
+ * and the brief file the goal line points at are keyed by the name, so both move
+ * with it; otherwise the goal text names a file of a name the session no longer has.
+ */
+export function syncManagedName(sessionId: string, newName: string): boolean {
+  const m = state[sessionId];
+  if (!m || !newName || m.name === newName) return false;
+  const oldPath = join(BRIEF_DIR, `${briefSlug(m)}.md`);
+  m.name = newName;
+  const newPath = join(BRIEF_DIR, `${briefSlug(m)}.md`);
+  if (oldPath !== newPath && existsSync(oldPath)) {
+    try { renameSync(oldPath, newPath); } catch { /* the next arming rewrites the brief under the new name */ }
+  }
+  saveState(state);
+  return true;
 }
 
 /**
@@ -5747,10 +5774,15 @@ export async function handleManage(
     }
   }
 
-  const resolved = await resolveSession(sessionIdOrName);
-  if (!resolved) return { ok: false, message: `no live session matches "${sessionIdOrName}"` };
+  const { resolved, near } = await resolveSessionDetailed(sessionIdOrName);
+  if (!resolved) {
+    return { ok: false, message: `no live session is named "${sessionIdOrName}"${near.length ? ` — not guessing; similar: ${near.join(", ")}. Use the exact name or the id.` : ""}` };
+  }
 
   const { sessionId, name } = resolved;
+  // The registry's current name is the truth: a rename since supervision began must show here.
+  const currentName = getPersistentSessionName(sessionId);
+  if (currentName) syncManagedName(sessionId, currentName);
 
   /**
    * supervise — a session puts itself under the manager in one call:

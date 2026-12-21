@@ -99,3 +99,64 @@ test("SessionStart on a reused pane replaces the name: project name, else droppe
   assert.equal(await refreshPaneName("PANE-1", "/nowhere", async () => undefined), undefined);
   assert.equal(getPersistentSessionName("PANE-1"), undefined);
 });
+
+// Daemon-hosted fork spawned by the claude of iTerm session A (no iTerm id of its own).
+test("fork rename: a daemon-hosted fork reporting the spawner's tty is not attributed to the spawner's pane", async () => {
+  const core = await import("../src/daemon/core-handlers.js");
+  const paneA = snap({ id: "A-34C1", tty: "/dev/ttys000", cwd: "/dev/ai/PAI" });
+  const req = { sessionId: "unknown-session", callerTty: "/dev/ttys000", daemonHosted: true, claudeSessionId: "79bb92f6-1111-2222-3333-444455556666" } as IpcRequest;
+  assert.equal(core.resolveCallerPane(req, [paneA]), undefined);
+  // An iTerm-hosted caller on that tty still resolves to its own pane.
+  assert.equal(core.resolveCallerPane({ sessionId: "unknown-session", callerTty: "/dev/ttys000" } as IpcRequest, [paneA])?.id, "A-34C1");
+});
+
+test("fork rename: rename from the fork leaves A's name and A's dir name unchanged", async () => {
+  const core = await import("../src/daemon/core-handlers.js");
+  const { setPersistentNameForDir, getPersistentNameForDir } = await import("../src/core/persistence.js");
+  const { findDaemonSession } = await import("../src/daemon/daemon-sessions.js");
+  await setPersistentSessionName("A-34C1", "PAI");
+  setPersistentNameForDir("/dev/ai/PAI", "PAI");
+  const FORK = "79bb92f6-1111-2222-3333-444455556666";
+  const r = core.renameDaemonHosted({ sessionId: "unknown-session", callerTty: "/dev/ttys000", daemonHosted: true, claudeSessionId: FORK } as IpcRequest, "MDF - Webseiten");
+  assert.equal(r.ok, true);
+  assert.equal(getPersistentSessionName("A-34C1"), "PAI");
+  assert.equal(getPersistentNameForDir("/dev/ai/PAI"), "PAI");
+  assert.equal(findDaemonSession(FORK)?.name, "MDF - Webseiten");
+});
+
+test("fork rename: a daemon-hosted caller with no own session id is refused", async () => {
+  const core = await import("../src/daemon/core-handlers.js");
+  const r = core.renameDaemonHosted({ sessionId: "unknown-session", daemonHosted: true } as IpcRequest, "X");
+  assert.equal(r.ok, false);
+  assert.match(r.error ?? "", /session id could not be determined/);
+});
+
+test("control-command name lookup is exact; a partial match is refused with candidates", async () => {
+  const { pickSessionByName } = await import("../src/daemon/manage.js");
+  const live = [
+    { id: "S1", name: "MDF - Webseiten (claude)", paiName: null },
+    { id: "S2", name: "zsh", paiName: "PAI" },
+  ];
+  const miss = pickSessionByName(live, "MDF - Webseiten", new Set());
+  assert.equal(miss.pick, undefined);
+  assert.equal(miss.near.length, 1);
+  assert.match(miss.near[0], /S1/);
+  assert.equal(pickSessionByName(live, "pai", new Set()).pick?.id, "S2");
+});
+
+test("rename updates the managers.json name and moves the manage brief file", async () => {
+  const { existsSync, mkdirSync: mk, writeFileSync, readFileSync } = await import("node:fs");
+  const { homedir } = await import("node:os");
+  const dir = join(homedir(), ".aibroker");
+  mk(join(dir, "manage-briefs"), { recursive: true });
+  const SID = "34C1939A-0000-0000-0000-000000000000";
+  writeFileSync(join(dir, "managers.json"), JSON.stringify({ [SID]: { sessionId: SID, name: "MDF - Webseiten", objective: "x" } }));
+  writeFileSync(join(dir, "manage-briefs", "mdf-webseiten.md"), "brief");
+  const manage = await import("../src/daemon/manage.js");
+  manage.startManagerLoop();
+  assert.equal(manage.syncManagedName("NOT-MANAGED", "X"), false);
+  assert.equal(manage.syncManagedName(SID, "PAI"), true);
+  assert.equal(JSON.parse(readFileSync(join(dir, "managers.json"), "utf8"))[SID].name, "PAI");
+  assert.equal(existsSync(join(dir, "manage-briefs", "pai.md")), true);
+  assert.equal(existsSync(join(dir, "manage-briefs", "mdf-webseiten.md")), false);
+});
