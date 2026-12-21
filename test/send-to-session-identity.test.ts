@@ -1023,3 +1023,13 @@ test("daemon: shared name resolves to the newest claude session", () => {
   const list = [{ name: "PAI", ts: 1 }, { name: "PAI", ts: 9 }, { name: "Other", ts: 20 }];
   assert.equal(ds.newestByName(list, "pai")?.ts, 9);
 });
+
+test("daemon: arming goes through the mailbox, nothing typed; refusal text names the mailbox path", () => {
+  const sent: Array<[string, string, string]> = [];
+  const msg = ds.armDaemonViaMailbox(DAEMON_SID, "ship it", "8h", (id, from, t) => { sent.push([id, from, t]); });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][0], DAEMON_SID);
+  assert.match(sent[0][2], /\/goal ship it \(until 8h\)/);
+  assert.match(msg, /mailbox/);
+  assert.match(ds.DAEMON_NO_GOAL_CHANNEL, /mailbox/);
+});

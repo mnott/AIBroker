@@ -85,5 +85,25 @@ export function newestByName<T extends { name?: string; ts?: number }>(entries: 
 
 export const DAEMON_NO_GOAL_CHANNEL =
   "this session is hosted by Claude Code's background daemon (no terminal pane); " +
-  "there is no /goal delivery channel to it, so it cannot be armed. " +
-  "Run it in a terminal pane (claude --resume) to manage it.";
+  "its bg-pty-host socket protocol is not wired, so nothing is typed into it. " +
+  "Arming goes through its mailbox instead (aibroker_set_goal / manage supervise with a goal); " +
+  "other manage actions need a terminal pane (claude --resume).";
+
+/** The mailbox text that asks a daemon-hosted session to set its own goal. */
+export function daemonGoalRequest(goal: string, until?: string): string {
+  return `[Goal request] Set your standing goal now by running: /goal ${goal.trim()}` + (until ? ` (until ${until})` : "");
+}
+
+/**
+ * Arm a daemon-hosted session through its mailbox: no keystroke is typed, the
+ * session's own hook shows the request and the session sets the goal itself.
+ */
+export function armDaemonViaMailbox(
+  sessionId: string,
+  goal: string,
+  until: string | undefined,
+  deposit: (id: string, from: string, text: string) => unknown,
+): string {
+  deposit(sessionId, "aibroker-manage", daemonGoalRequest(goal, until));
+  return "goal request delivered to the session's mailbox (daemon-hosted: nothing typed, arming is not verified; the session sets /goal itself when it reads it)";
+}
