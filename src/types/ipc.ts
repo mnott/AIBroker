@@ -28,6 +28,13 @@ export interface IpcRequest {
    */
   callerTty?: string;
   /**
+   * The caller's claude process is hosted by the Claude background daemon (its
+   * ancestry runs through `daemon run` / `--bg-pty-host` / `--fork-session`).
+   * Such a caller sits in no terminal of its own: the tty and iTerm id it could
+   * report belong to whichever pane spawned the daemon.
+   */
+  daemonHosted?: boolean;
+  /**
    * The Claude Code session uuid the caller runs under, when known. A session
    * moved into a Claude background session keeps announcing the iTerm pane it
    * started in (now a shell) while the pane you see runs `claude attach`; the

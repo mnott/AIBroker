@@ -274,7 +274,34 @@ export function snapForCaller(id: string | undefined, claudeSessionId: string | 
  * wrong tab); with no attach viewer, the claimed pane stands.
  */
 export function resolveCallerPane(req: IpcRequest, snapshots: SessionSnapshot[]): SessionSnapshot | undefined {
-  return snapForCaller(callerItermId(req), req.claudeSessionId, snapshots, req.callerTty, !!findDaemonSession(req.claudeSessionId));
+  return snapForCaller(callerItermId(req), req.claudeSessionId, snapshots,
+    // A caller the client flagged as daemon-hosted has no terminal of its own: any tty is the spawner's.
+    req.daemonHosted ? undefined : req.callerTty, isDaemonHostedCaller(req));
+}
+
+/**
+ * Hosted by the Claude background daemon: registered as such, or flagged by the
+ * client from its process ancestry. Daemon-hosted sessions share ONE spawner, so
+ * nothing about the spawner (env id, tty, cwd) may be attributed to them.
+ */
+export function isDaemonHostedCaller(req: IpcRequest): boolean {
+  return !!req.daemonHosted || !!findDaemonSession(req.claudeSessionId);
+}
+
+/**
+ * rename for a daemon-hosted caller: keyed to its own Claude session id and own
+ * cwd, recorded in its own daemon-session entry. No iTerm session, session-names,
+ * session-dir-names, managers or tab visual is touched. Without an own identity
+ * the rename is refused rather than guessed.
+ */
+export function renameDaemonHosted(req: IpcRequest, name: string): { ok: true; result: Record<string, unknown> } | { ok: false; error: string } {
+  const id = req.claudeSessionId;
+  if (!id) {
+    return { ok: false, error: "rename refused: this session is hosted by Claude Code's background daemon and its own session id could not be determined; run it in a terminal pane or retry from a session with CLAUDE_CODE_SESSION_ID." };
+  }
+  recordDaemonSession({ claudeSessionId: id, name });
+  log(`Persisted name "${name}" for daemon-hosted session ${id.slice(0, 8)} (no terminal pane; no iTerm state touched)`);
+  return { ok: true, result: { success: true, name, sessionId: id } };
 }
 
 /**
@@ -298,7 +325,7 @@ export async function callerSelfId(req: IpcRequest, snapshots?: SessionSnapshot[
   if (pane) return pane;
   // Hosted by the Claude background daemon: its own registry entry, never the
   // TERM_SESSION_ID inherited from the pane that started the daemon.
-  if (req.claudeSessionId && findDaemonSession(req.claudeSessionId)) return req.claudeSessionId;
+  if (req.claudeSessionId && isDaemonHostedCaller(req)) return req.claudeSessionId;
   const claimed = callerItermId(req);
   if (claimed && claimed !== UNKNOWN_SESSION_ID) return claimed;
   const resolved = await resolveSelfSessionId({
@@ -1549,7 +1576,10 @@ export function registerCoreHandlers(
         cwd: s.cwd,
       }));
       const hits = await matchAllSessions([target], candidates, {
-        kinds: ["exact", "normalised", "substring"],
+        // Control commands (send, set_goal, manage) need an exact name: a
+        // substring hit silently addressed a different session. A miss is
+        // refused with the list of available sessions instead.
+        kinds: ["exact", "normalised"],
         // A session running in the project the target names outranks one that
         // merely carries the name (a "PAI" tab sitting in a CaseLeaf checkout).
         // Measured Claude outranks a measured shell — the process table, not
@@ -2518,6 +2548,9 @@ export function registerCoreHandlers(
     const { name } = req.params as { name: string };
     if (!name) return { ok: false, error: "name is required" };
 
+    // Daemon-hosted callers are never attributed to a pane (see renameDaemonHosted).
+    if (isDaemonHostedCaller(req)) return renameDaemonHosted(req, name);
+
     // A caller inside tmux identifies by $TMUX_PANE (correct per pane). Its
     // inherited ITERM_SESSION_ID points at whatever iTerm tab first started the
     // tmux server — a DIFFERENT session — so for tmux callers we MUST ignore it
@@ -2627,6 +2660,7 @@ export function registerCoreHandlers(
     if (itermSessionId) {
       // updateName searches by backendSessionId (iTerm2 UUID)
       manager.updateName(itermSessionId, name);
+      (await import("./manage.js")).syncManagedName(itermSessionId, name);
     } else {
       const session = manager.activeSession;
       if (session) manager.updateName(session.id, name);

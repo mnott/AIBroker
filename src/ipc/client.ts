@@ -61,6 +61,30 @@ function callerClaudeSessionId(): string | undefined {
   return _claudeSessionId ?? undefined;
 }
 
+/** True when a claude command line is a daemon-hosted session or the daemon itself. */
+export function isDaemonHostedCommand(cmd: string): boolean {
+  return /--bg-pty-host|--fork-session|\bdaemon run\b|--spawned-by/.test(cmd);
+}
+
+let _daemonHosted: boolean | undefined;
+
+/** Whether any ancestor of this process is daemon-hosted (cached; false when unknown). */
+function callerDaemonHosted(): boolean {
+  if (_daemonHosted !== undefined) return _daemonHosted;
+  _daemonHosted = false;
+  try {
+    let pid = process.ppid;
+    for (let hop = 0; hop < 8 && pid > 1; hop++) {
+      const line = execFileSync("ps", ["-o", "ppid=,command=", "-p", String(pid)], { encoding: "utf8", timeout: 5_000 }).trim();
+      const m = /^(\d+)\s+(.*)$/.exec(line);
+      if (!m) break;
+      if (isDaemonHostedCommand(m[2])) { _daemonHosted = true; break; }
+      pid = Number(m[1]);
+    }
+  } catch { /* no ps: no answer */ }
+  return _daemonHosted;
+}
+
 function resolveTty(): string | null {
   // The direct case: a CLI run straight in the pane owns the terminal.
   for (const fd of [0, 1, 2]) {
@@ -297,8 +321,15 @@ export class WatcherClient {
         const itermId = isWorker ? undefined : process.env.ITERM_SESSION_ID;
         if (itermId) request.itermSessionId = itermId;
         if (!isWorker && process.env.TMUX_PANE) request.tmuxPane = process.env.TMUX_PANE;
-        const tty = callerTty();
-        if (tty) request.callerTty = tty;
+        // A daemon-hosted caller owns no terminal: the tty the ancestor walk
+        // finds is the daemon spawner's, so it is withheld and flagged instead.
+        const hosted = !isWorker && callerDaemonHosted();
+        if (hosted) {
+          request.daemonHosted = true;
+        } else {
+          const tty = callerTty();
+          if (tty) request.callerTty = tty;
+        }
         const claudeSessionId = isWorker ? undefined : callerClaudeSessionId();
         if (claudeSessionId) request.claudeSessionId = claudeSessionId;
         socket!.write(JSON.stringify(request) + "\n");
