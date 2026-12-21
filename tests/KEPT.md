@@ -78,3 +78,4 @@ Tests are governed: a test file stays only with evidence. (a) a real product bug
 | test/fixtures/agentish-traffic/valid.jsonl | c | fixture for test/agentish-traffic.test.ts |
 | test/linux/real-claude-guest.sh | c | guest half of vm-acceptance.sh --real-claude: drives real Claude Code in tmux by reading the pane (v0.61.0 Linux acceptance, fbc2360) |
 | test/linux/task-prompt.txt | c | fixture prompt consumed by test/linux/real-claude-guest.sh (v0.61.0 Linux acceptance, fbc2360) |
+| test/manage-api-error-alert.test.ts | a | live 2026-12-01: managed session PAI had 14 consecutive API-error turns over 4h (server_error, isApiErrorMessage); manager logged 'goal still active' every tick and alerted nobody; operator found the hung session by hand. Pins the once-per-streak API-error alert on the transcript tail. |

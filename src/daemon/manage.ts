@@ -461,6 +461,15 @@ export interface ManagedSession {
    * once the pane has also gone static long enough to confirm it.
    */
   stuckSince?: number;
+  /**
+   * When a run of API-error turns first began, for the operator alert.
+   *
+   * Set the moment a qualifying streak is seen, cleared by any successful
+   * assistant entry — like `stuckSince`, this is the once-per-streak clock:
+   * without it the same four-hour outage would buzz every tick (live
+   * 2026-12-01: 14 server_error turns over 4h, manager silent throughout).
+   */
+  apiErrorStreakSince?: number;
   /** When arming last logged "busy, not arming" for this session — the dedup
    *  clock for that note, since the skip itself happens every tick while the
    *  session stays mid-turn. */
@@ -2073,6 +2082,106 @@ function parseProcessReading(out: string): { isSession: boolean; pid: string | n
  * session) is not this case and is returned as `0`, which is why the
  * distinction is undefined-vs-number rather than falsy-vs-truthy.
  */
+/**
+ * How long an API-error streak must span before the operator hears about it.
+ *
+ * A single error is a hiccup — Claude Code retries and usually recovers. The
+ * incident this exists for (2026-12-01) was 14 consecutive server_error turns
+ * over four hours with the manager logging "goal still active" every tick.
+ * Three errors alone would buzz on any transient blip; three spread over at
+ * least 20 minutes means every retry has failed and the session is genuinely
+ * frozen while its goal stays armed.
+ */
+const API_ERROR_STREAK_MIN = 3;
+const API_ERROR_STREAK_SPAN_MS = 20 * 60_000;
+
+/**
+ * The trailing run of API-error assistant entries in a transcript tail.
+ *
+ * Scans from the newest entry backwards: `isApiErrorMessage === true` or text
+ * starting with "API Error:" marks an error entry; any other assistant entry
+ * is a success and ends the streak (returning null — the session recovered).
+ * Non-assistant entries (user echoes, system informational lines like
+ * "Goal still active … retrying in 1 min") are skipped: they are noise around
+ * the errors, not evidence either way. Unparseable lines (a truncated tail
+ * read) are likewise ignored rather than treated as a success, so a partial
+ * read never fabricates recovery.
+ */
+export function apiErrorStreak(lines: string[]): { count: number; firstAt: number; lastText: string } | null {
+  let count = 0;
+  let firstAt = 0;
+  let lastText = "";
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    let j: any;
+    try {
+      j = JSON.parse(line);
+    } catch {
+      continue; // truncated tail line: not evidence of anything
+    }
+    if (j.type !== "assistant") continue;
+    const text = Array.isArray(j.message?.content)
+      ? j.message.content.map((c: any) => (typeof c?.text === "string" ? c.text : "")).join("")
+      : typeof j.message?.content === "string" ? j.message.content : "";
+    const isErr = j.isApiErrorMessage === true || text.startsWith("API Error:");
+    if (!isErr) {
+      // Scanning newest→oldest: a success met while collecting errors is OLDER
+      // than them (the session recovered before this streak began), so it ends
+      // the scan but not the streak. A success that IS the newest entry — hit
+      // before any error — means there is no trailing run at all.
+      if (count === 0) return null;
+      break;
+    }
+    count++;
+    const t = Date.parse(j.timestamp ?? "");
+    if (Number.isFinite(t)) firstAt = t;
+    if (!lastText) lastText = text;
+  }
+  return count > 0 ? { count, firstAt, lastText } : null;
+}
+
+/**
+ * Alert the operator ONCE per streak when a session's turns keep ending in
+ * API errors (see apiErrorStreak). Returns true if an alert went out.
+ *
+ * Read from the transcript tail, not the pane: during the incident the retry
+ * entries kept the screen moving, so every pane-based "quiet" gate continued
+ * past the check — this must run before those gates. Arming is untouched:
+ * the errors are outside the session (a blocked router), and re-typing /goal
+ * into a session stuck in its own retry wait would only pile up input.
+ */
+function apiErrorAlert(m: ManagedSession, now: number): boolean {
+  let tail: string[];
+  try {
+    const file = m.transcriptFile ?? sessionTranscriptFile(m.sessionId);
+    if (!file) return false;
+    // The streak threshold is 3 entries over 20 minutes; the last ~200 lines
+    // bound that generously. readGoalRelevantTail already reads backwards in
+    // megabyte chunks, so this is a slice of what was cheaply available —
+    // never a whole-file read.
+    tail = readGoalRelevantTail(file).slice(-200);
+  } catch {
+    return false; // unreadable transcript: say nothing rather than guess
+  }
+  const streak = apiErrorStreak(tail);
+  if (!streak) {
+    if (m.apiErrorStreakSince !== undefined) {
+      delete m.apiErrorStreakSince;
+      note(m, "API errors cleared — a successful turn landed");
+    }
+    return false;
+  }
+  if (streak.count < API_ERROR_STREAK_MIN || now - streak.firstAt < API_ERROR_STREAK_SPAN_MS) return false;
+  if (m.apiErrorStreakSince !== undefined) return false; // already told about this streak
+  m.apiErrorStreakSince = now;
+  const spanMin = Math.round((now - streak.firstAt) / 60_000);
+  const snippet = streak.lastText.slice(0, 160);
+  void alertBlocked(m, `⚠️ ${m.name} — every turn has ended in an API error for ${spanMin}m (${streak.count} errors). Latest: ${snippet}`);
+  note(m, `API error streak (${streak.count} over ${spanMin}m) — alerted the operator, not re-arming`);
+  return true;
+}
+
 export function usageFromLines(lines: string[]): number | undefined {
   const msgs: any[] = [];
   for (const line of lines) {
@@ -5315,6 +5424,12 @@ async function tick(now = Date.now()): Promise<void> {
      * between its own retries. The banner coexists with "Goal still active",
      * so this never re-arms — it only breaks the retry wait.
      */
+    // API-ERROR STREAK ALERT — ahead of every gate below that continues on a
+    // busy pane: during the incident the retry entries kept the transcript
+    // moving, so `working` was true and nothing after it ever ran. Reading is
+    // from the transcript tail; arming is untouched (see apiErrorAlert).
+    if (apiErrorAlert(m, now)) dirty = true;
+
     if (apiRetryNudge(m, content, now)) {
       dirty = true;
       continue;
