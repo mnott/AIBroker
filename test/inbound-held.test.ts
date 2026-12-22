@@ -68,3 +68,38 @@ test("flush then reload does not deliver twice", async () => {
   await wait(600);
   assert.equal(created.length, 1);
 });
+
+// ── ingress: wake and deposit share one deterministic target ──────────────
+test("two sessions named like the owner: one target for deposit and wake, same in both enumeration orders", async () => {
+  const facade = await import("../src/transport/sync-facade.js");
+  const state = await import("../src/core/state.js");
+  const { setPersistentSessionName } = await import("../src/core/persistence.js");
+  const mk = (id: string) => ({ id, name: "X", profileName: "d", tabTitle: null, tty: "/dev/null", atPrompt: false, paiName: "X" });
+  setPersistentSessionName("sess-b", "X");
+  setPersistentSessionName("sess-a", "X");
+  const woken: string[] = [];
+  let order = [mk("sess-b"), mk("sess-a")];
+  mock.module("../src/transport/sync-facade.js", {
+    namedExports: { ...facade, snapshotAllSessions: async () => order, isClaudeSession: async () => true },
+  });
+  const realDeliver = await import("../src/daemon/deliver.js");
+  mock.module("../src/daemon/deliver.js", {
+    namedExports: { ...realDeliver, wakeAndConfirm: async (id: string) => { woken.push(id); return { delivered: true, via: "pty" }; } },
+  });
+  const logs: string[] = [];
+  const orig = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((c: any) => { logs.push(String(c)); return true; }) as any;
+  try {
+    for (const o of [[mk("sess-b"), mk("sess-a")], [mk("sess-a"), mk("sess-b")]]) {
+      order = o;
+      state.drainSessionMailbox(["sess-a", "sess-b"]);
+      const r = await I.deliverMachineMessage("mail", "X", "payload-1");
+      assert.equal(r.ok, true, r.detail);
+      assert.equal(woken.at(-1), "sess-a");
+      assert.deepEqual(state.drainSessionMailbox(["sess-b"]).length, 0);
+      assert.deepEqual(state.drainSessionMailbox(["sess-a"]).map((m) => m.content), ["payload-1"]);
+    }
+  } finally { process.stderr.write = orig as any; }
+  assert.deepEqual(woken, ["sess-a", "sess-a"]);
+  assert.ok(logs.some((l) => /owner "X" → session sess-a.*2 candidate/.test(l)), `log line missing: ${logs.join("|")}`);
+});
