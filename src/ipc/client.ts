@@ -66,18 +66,12 @@ export function isDaemonHostedCommand(cmd: string): boolean {
   return /--bg-pty-host|--fork-session|\bdaemon run\b|--spawned-by/.test(cmd);
 }
 
-/** A Claude Code background job carries CLAUDE_JOB_DIR; it owns no terminal pane. */
-export function isBackgroundJobEnv(env: NodeJS.ProcessEnv): boolean {
-  return !!env.CLAUDE_JOB_DIR;
-}
-
 let _daemonHosted: boolean | undefined;
 
 /** Whether any ancestor of this process is daemon-hosted (cached; false when unknown). */
 function callerDaemonHosted(): boolean {
   if (_daemonHosted !== undefined) return _daemonHosted;
   _daemonHosted = false;
-  if (isBackgroundJobEnv(process.env)) { _daemonHosted = true; return true; }
   try {
     let pid = process.ppid;
     for (let hop = 0; hop < 8 && pid > 1; hop++) {
@@ -315,23 +309,21 @@ export class WatcherClient {
       }
 
       socket = connect(this.socketPath, () => {
-        // A hosted caller (background job) inherits the spawning pane's env
-        // ids; it must not present them as its own identity.
-        const hosted = process.env.PAI_WORKER !== "1" && callerDaemonHosted();
         const request: IpcRequest = {
           id: randomUUID(),
-          sessionId: hosted ? UNKNOWN_SESSION_ID : this.sessionId,
+          sessionId: this.sessionId,
           method,
           params,
         };
         // Same reasoning as the constructor: a worker must never claim the
         // pane's inherited env-var identity.
         const isWorker = process.env.PAI_WORKER === "1";
-        const itermId = isWorker || hosted ? undefined : process.env.ITERM_SESSION_ID;
+        const itermId = isWorker ? undefined : process.env.ITERM_SESSION_ID;
         if (itermId) request.itermSessionId = itermId;
-        if (!isWorker && !hosted && process.env.TMUX_PANE) request.tmuxPane = process.env.TMUX_PANE;
+        if (!isWorker && process.env.TMUX_PANE) request.tmuxPane = process.env.TMUX_PANE;
         // A daemon-hosted caller owns no terminal: the tty the ancestor walk
         // finds is the daemon spawner's, so it is withheld and flagged instead.
+        const hosted = !isWorker && callerDaemonHosted();
         if (hosted) {
           request.daemonHosted = true;
         } else {

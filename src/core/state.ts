@@ -262,7 +262,7 @@ export function hasAttachAlias(claudeSessionId: string): boolean {
 
 /** Every mailbox key a caller reads: its own id plus any pane viewing its session. */
 export function mailboxKeys(id: string | undefined, claudeSessionId?: string): string[] {
-  const keys = id ? [id] : claudeSessionId ? [claudeSessionId] : [];
+  const keys = id ? [id] : [];
   if (claudeSessionId) {
     for (const [pane, uuid] of attachAliases) {
       if (pane !== id && sameClaudeSession(uuid, claudeSessionId)) keys.push(pane);

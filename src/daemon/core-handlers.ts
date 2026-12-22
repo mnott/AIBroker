@@ -117,11 +117,8 @@ const HUB_VERSION = getPackageVersion();
  * across a move between windows.
  */
 export function callerItermId(req: IpcRequest): string | undefined {
-  // A hosted caller (background job) inherits the spawning pane's ids; the
-  // literal unknown-session is "no identity", never a shared key.
-  if (isDaemonHostedCaller(req)) return undefined;
   const raw = req.itermSessionId ?? req.sessionId;
-  if (!raw || raw === UNKNOWN_SESSION_ID) return undefined;
+  if (!raw) return undefined;
   return raw.includes(":") ? raw.split(":").pop()! : raw;
 }
 
@@ -384,11 +381,6 @@ export function resolveSenderLabel(req: IpcRequest, snapshots: SessionSnapshot[]
   const senderItermId = callerItermId(req);
   const senderSnap = resolveCallerPane(req, snapshots);
   if (senderSnap) return senderSnap.paiName ?? senderSnap.id;
-  // Hosted or identity-less caller: its own daemon-session name, else a job
-  // label from its own claude id — never another session's name.
-  if (!senderItermId && req.claudeSessionId) {
-    return findDaemonSession(req.claudeSessionId)?.name ?? `job:${req.claudeSessionId.slice(0, 8)}`;
-  }
   return senderItermId ?? "unknown";
 }
 
@@ -1613,9 +1605,6 @@ export function registerCoreHandlers(
     }
 
     let snapshots = withPersistentNames(await listedSessions());
-    if (!callerItermId(req) && !req.claudeSessionId && !resolveCallerPane(req, snapshots)) {
-      return { ok: false, error: "Cannot determine the sender's session ID, so nothing was sent (the sender is not guessed from another session). Run from a terminal pane or a Claude session with CLAUDE_CODE_SESSION_ID." };
-    }
     rememberIdSession(callerItermId(req) ?? "", req.claudeSessionId);
     let match = await resolveTarget(snapshots);
     let itermSessionId = match.id;
@@ -1999,9 +1988,8 @@ export function registerCoreHandlers(
    */
   const mailboxSessionId = (req: IpcRequest): string | undefined => {
     const { sessionId: explicitSessionId } = req.params as { sessionId?: string };
-    const hosted = isDaemonHostedCaller(req);
-    const rawId = hosted ? explicitSessionId : (req.itermSessionId ?? explicitSessionId ?? req.sessionId);
-    if (!rawId || rawId === UNKNOWN_SESSION_ID) return undefined;
+    const rawId = req.itermSessionId ?? explicitSessionId ?? req.sessionId;
+    if (!rawId) return undefined;
     // Normalize "w0t0p0:UUID" → "UUID"
     return rawId.includes(":") ? rawId.split(":").pop()! : rawId;
   };
@@ -2023,7 +2011,7 @@ export function registerCoreHandlers(
   server.on("session_mailbox_receive", async (req) => {
     const itermSessionId = mailboxSessionId(req);
     if (!hasMailboxIdentity(req)) {
-      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session (it is not guessed from another session)" };
+      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session" };
     }
     const messages = drainSessionMailbox(await mailboxKeysFor(req, itermSessionId));
     return { ok: true, result: { messages, sessionId: itermSessionId } };
@@ -2033,7 +2021,7 @@ export function registerCoreHandlers(
   server.on("session_mailbox_peek", async (req) => {
     const itermSessionId = mailboxSessionId(req);
     if (!hasMailboxIdentity(req)) {
-      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session (it is not guessed from another session)" };
+      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session" };
     }
     const keys = await mailboxKeysFor(req, itermSessionId);
     if ((req.params as { waiter?: boolean }).waiter) registerMailboxWaiter(keys);
@@ -2044,7 +2032,7 @@ export function registerCoreHandlers(
   server.on("channel_poll", async (req) => {
     const itermSessionId = mailboxSessionId(req);
     if (!hasMailboxIdentity(req)) {
-      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session (it is not guessed from another session)" };
+      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session" };
     }
     const keys = await mailboxKeysFor(req, itermSessionId);
     registerChannelSubscriber(keys);
@@ -2088,7 +2076,7 @@ export function registerCoreHandlers(
   server.on("session_mailbox_ack", async (req) => {
     const itermSessionId = mailboxSessionId(req);
     if (!hasMailboxIdentity(req)) {
-      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session (it is not guessed from another session)" };
+      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session" };
     }
     const { count } = req.params as { count?: number };
     const cleared = markMailboxShown(await mailboxKeysFor(req, itermSessionId), count ?? Infinity);
