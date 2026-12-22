@@ -88,7 +88,7 @@ async function dropFacadeMemo() {
 }
 
 function req(fields: Partial<IpcRequest>): IpcRequest {
-  return { id: "r1", sessionId: "unknown-session", method: "send_to_session", params: {}, ...fields } as IpcRequest;
+  return { id: "r1", sessionId: "session-caller-x", method: "send_to_session", params: {}, ...fields } as IpcRequest;
 }
 
 // ── A: a failed enumeration must retry, then queue — never "not found" ─────
@@ -1032,4 +1032,126 @@ test("daemon: arming goes through the mailbox, nothing typed; refusal text names
   assert.match(sent[0][2], /\/goal ship it \(until 8h\)/);
   assert.match(msg, /mailbox/);
   assert.match(ds.DAEMON_NO_GOAL_CHANNEL, /mailbox/);
+});
+
+// ── D: a background job has its own mailbox identity ───────────────────────
+
+const JOB_UUID = "4f3a9c1e-1111-4222-8333-944455556666";
+const paiPane: SessionSnapshot = {
+  id: "session-pai-1", name: "claude", profileName: "Default", tabTitle: null,
+  tty: "/dev/ttys021", atPrompt: false, paiName: "PAI",
+};
+const mbReq = (fields: Partial<IpcRequest>) => req({ method: "session_mailbox_receive", ...fields });
+
+test("D/T1: hosted caller with the spawning pane's id drains its OWN mailbox, not that pane's, and is not labelled as it", async () => {
+  const { depositToSessionMailbox } = await import("../src/core/state.js");
+  depositToSessionMailbox("session-pai-1", "someone", "for PAI only");
+  depositToSessionMailbox(JOB_UUID, "someone", "for the job");
+  const recv = registerAndCapture().get("session_mailbox_receive")!;
+  const hosted = { sessionId: "session-pai-1", daemonHosted: true, claudeSessionId: JOB_UUID } as Partial<IpcRequest>;
+  const r = await recv(mbReq(hosted));
+  assert.equal(r.ok, true);
+  const msgs = (r as any).result.messages as Array<{ content: string }>;
+  assert.deepEqual(msgs.map((m) => m.content), ["for the job"]);
+  // PAI's own deposit is still there.
+  assert.deepEqual(drainSessionMailbox("session-pai-1").map((m) => m.content), ["for PAI only"]);
+  // Sender label is the job's, so targeting PAI is not a "same session" send.
+  assert.equal(callerItermId(req(hosted)), undefined);
+  const label = resolveSenderLabel(req(hosted), [paiPane]);
+  assert.equal(label, `job:${JOB_UUID.slice(0, 8)}`);
+  assert.notEqual(label, "PAI");
+});
+
+test("D/T2: a caller with no identity at all gets a clear error, not a shared unknown-session mailbox", async () => {
+  const { depositToSessionMailbox } = await import("../src/core/state.js");
+  depositToSessionMailbox("unknown-session", "someone", "stray");
+  const handlers = registerAndCapture();
+  const r = await handlers.get("session_mailbox_receive")!(mbReq({ sessionId: "unknown-session" }));
+  assert.equal(r.ok, false);
+  assert.match((r as any).error, /Cannot determine session ID/);
+  assert.match((r as any).error, /not guessed/);
+  const s = await handlers.get("send_to_session")!(req({ sessionId: "unknown-session", params: { target: "PAI", message: "hi" } }));
+  assert.equal(s.ok, false);
+  assert.match((s as any).error, /Cannot determine the sender/);
+  drainSessionMailbox("unknown-session");
+});
+
+test("D: isBackgroundJobEnv recognises CLAUDE_JOB_DIR", async () => {
+  const { isBackgroundJobEnv } = await import("../src/ipc/client.js");
+  assert.equal(isBackgroundJobEnv({ CLAUDE_JOB_DIR: "/x" }), true);
+  assert.equal(isBackgroundJobEnv({}), false);
+});
+
+// ── E: background jobs are addressable by their session name ────────────────
+const JOB_J = "9d8e7f60-aaaa-4bbb-8ccc-0123456789ab";
+const jobReq = (fields: Partial<IpcRequest>) => req({ sessionId: "unknown-session", daemonHosted: true, isJob: true, claudeSessionId: JOB_J, ...fields });
+
+test("E/a: job registers as PAI; send_to_session(PAI) from another session lands in ITS mailbox, receive returns it", () => withStubLock(async () => {
+  invalidateSnapshotCache();
+  const original = _internal.runItermJxa;
+  _internal.runItermJxa = () => APPLESCRIPT_ONE_LIVE_SESSION;
+  try {
+    const h = registerAndCapture();
+    // first IPC contact registers the job under its name
+    await h.get("session_mailbox_peek")!(jobReq({ method: "session_mailbox_peek", jobName: "PAI" }));
+    const reg = await h.get("sessions")!(req({ method: "sessions", sessionId: "session-live-1" }));
+    const row = ((reg as any).result.sessions as any[]).find((s) => s.transport === "job");
+    assert.equal(row.name, "PAI");
+    assert.equal(row.claudeSessionId, JOB_J);
+    assert.equal(resolveSenderLabel(jobReq({ jobName: "PAI" }), []), "PAI");
+    const r = await h.get("send_to_session")!(req({ sessionId: "session-live-1", itermSessionId: "session-live-1", params: { target: "PAI", message: "hello job" } }));
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal((r as any).result.sessionId, JOB_J);
+    const got = await h.get("session_mailbox_receive")!(jobReq({ method: "session_mailbox_receive", jobName: "PAI" }));
+    assert.deepEqual(((got as any).result.messages as any[]).map((m) => m.content), ["hello job"]);
+  } finally {
+    _internal.runItermJxa = original;
+    invalidateSnapshotCache();
+    await dropFacadeMemo();
+  }
+}));
+
+test("E/c: job without a resolvable name is labelled job:<id8> and receives messages sent to that label", () => withStubLock(async () => {
+  invalidateSnapshotCache();
+  const JOB_N = "c0ffee11-aaaa-4bbb-8ccc-0123456789ab";
+  const original = _internal.runItermJxa;
+  _internal.runItermJxa = () => APPLESCRIPT_ONE_LIVE_SESSION;
+  try {
+    const h = registerAndCapture();
+    const nj = (f: Partial<IpcRequest> = {}) => jobReq({ claudeSessionId: JOB_N, ...f });
+    await h.get("session_mailbox_peek")!(nj({ method: "session_mailbox_peek" }));
+    assert.equal(resolveSenderLabel(nj(), []), "job:c0ffee11");
+    const r = await h.get("send_to_session")!(req({ sessionId: "session-live-1", itermSessionId: "session-live-1", params: { target: "job:c0ffee11", message: "to unnamed" } }));
+    assert.equal(r.ok, true, JSON.stringify(r));
+    const got = await h.get("session_mailbox_receive")!(nj({ method: "session_mailbox_receive" }));
+    assert.deepEqual(((got as any).result.messages as any[]).map((m) => m.content), ["to unnamed"]);
+  } finally {
+    _internal.runItermJxa = original;
+    invalidateSnapshotCache();
+    await dropFacadeMemo();
+  }
+}));
+
+test("E/migrate: first registration moves undelivered mail left in the same-named pane mailbox, once", async () => {
+  const { depositToSessionMailbox, peekSessionMailbox } = await import("../src/core/state.js");
+  const JOB_M = "aa11bb22-aaaa-4bbb-8ccc-0123456789ab";
+  setPersistentSessionName("pane-migrate-1", "MigrateMe");
+  depositToSessionMailbox("pane-migrate-1", "x", "left behind");
+  const h = registerAndCapture();
+  const mj = () => jobReq({ claudeSessionId: JOB_M, jobName: "MigrateMe", method: "session_mailbox_peek" });
+  await h.get("session_mailbox_peek")!(mj());
+  assert.deepEqual(peekSessionMailbox(JOB_M).map((m) => m.content), ["left behind"]);
+  assert.equal(peekSessionMailbox("pane-migrate-1").length, 0);
+  depositToSessionMailbox("pane-migrate-1", "x", "later pane mail");
+  await h.get("session_mailbox_peek")!(mj()); // second contact: nothing moves again
+  assert.equal(peekSessionMailbox("pane-migrate-1").length, 1);
+  drainSessionMailbox(JOB_M); drainSessionMailbox("pane-migrate-1");
+});
+
+test("E: pickNameCollision — subscribed side wins; tie goes to the more recent registration", () => {
+  const now = 1_000_000_000;
+  assert.equal(ds.pickNameCollision({ lastSubscribed: 0, start: 10 }, { lastSubscribed: now - 1000, ts: 5 }, now).pick, "job");
+  assert.equal(ds.pickNameCollision({ lastSubscribed: now - 1000, start: 1 }, { lastSubscribed: 0, ts: 50 }, now).pick, "pane");
+  assert.equal(ds.pickNameCollision({ lastSubscribed: 0, start: 10 }, { lastSubscribed: 0, ts: 50 }, now).pick, "job");
+  assert.equal(ds.pickNameCollision({ lastSubscribed: 0, start: 90 }, { lastSubscribed: 0, ts: 50 }, now).pick, "pane");
 });

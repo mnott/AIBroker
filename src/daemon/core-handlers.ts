@@ -45,6 +45,8 @@ import { clearAllPaiNames, findItermBundleIdImpostors } from "../adapters/iterm/
 import type { SessionSnapshot } from "../adapters/iterm/core.js";
 import { dropSessionMemo, snapshotAllSessions, typeIntoSession, setSessionTitle, itermViewerSessionId, aibrokerIdForPane, isClaudeSession, wasLastEnumerationReliable } from "../transport/sync-facade.js";
 import { sameClaudeSession } from "../core/claude-attach.js";
+import { listJobSessions, jobLabel, findJobsByTarget } from "./daemon-sessions.js";
+import { noteJobCaller, pickPaneOrJob } from "./job-route.js";
 import { findDaemonSession, recordDaemonSession, dropDaemonSession, listDaemonSessions, newestByName, armDaemonViaMailbox, DAEMON_NO_GOAL_CHANNEL } from "./daemon-sessions.js";
 import { resolveSelfSessionId, readPaiSessionMap, paneSuffix, recordSessionStart } from "./pai-session-map.js";
 import { readClaudeRegistry, isNativePeer } from "../core/native-peers.js";
@@ -117,8 +119,11 @@ const HUB_VERSION = getPackageVersion();
  * across a move between windows.
  */
 export function callerItermId(req: IpcRequest): string | undefined {
+  // A hosted caller (background job) inherits the spawning pane's ids; the
+  // literal unknown-session is "no identity", never a shared key.
+  if (isDaemonHostedCaller(req)) return undefined;
   const raw = req.itermSessionId ?? req.sessionId;
-  if (!raw) return undefined;
+  if (!raw || raw === UNKNOWN_SESSION_ID) return undefined;
   return raw.includes(":") ? raw.split(":").pop()! : raw;
 }
 
@@ -381,15 +386,27 @@ export function resolveSenderLabel(req: IpcRequest, snapshots: SessionSnapshot[]
   const senderItermId = callerItermId(req);
   const senderSnap = resolveCallerPane(req, snapshots);
   if (senderSnap) return senderSnap.paiName ?? senderSnap.id;
+  // Hosted or identity-less caller: its own daemon-session name, else a job
+  // label from its own claude id — never another session's name.
+  if (!senderItermId && req.claudeSessionId) {
+    return findDaemonSession(req.claudeSessionId)?.name
+      ?? listJobSessions().find((j) => j.sessionId === req.claudeSessionId)?.name
+      ?? jobLabel(req.claudeSessionId);
+  }
   return senderItermId ?? "unknown";
 }
 
 export function registerCoreHandlers(
-  server: IpcServer,
+  rawServer: IpcServer,
   registry: AdapterRegistry,
   _apiBackend: APIBackend,
   manager: HybridSessionManager,
 ): void {
+  // A background job registers under its name on its first contact, whatever it calls.
+  const server = {
+    on: (method: string, handler: Parameters<IpcServer["on"]>[1]) =>
+      rawServer.on(method, (req) => { noteJobCaller(req); return handler(req); }),
+  } as unknown as IpcServer;
 
   server.on("register_adapter", async (req) => {
     const { name, socketPath } = req.params as { name: string; socketPath: string };
@@ -529,6 +546,23 @@ export function registerCoreHandlers(
         kind: d.kind,
         sessionKind: "claude-code",
         claudeSessionId: d.sessionId,
+        native: false,
+        active: false,
+      } as unknown as (typeof sessions)[number]);
+    }
+    for (const j of listJobSessions()) {
+      sessions.push({
+        index: sessions.length + 1,
+        sessionId: j.sessionId,
+        name: j.name ?? jobLabel(j.sessionId),
+        tabTitle: undefined,
+        paiName: j.name,
+        atPrompt: false,
+        transport: j.transport,
+        cwd: null,
+        kind: j.kind,
+        sessionKind: "claude-code",
+        claudeSessionId: j.sessionId,
         native: false,
         active: false,
       } as unknown as (typeof sessions)[number]);
@@ -1605,6 +1639,9 @@ export function registerCoreHandlers(
     }
 
     let snapshots = withPersistentNames(await listedSessions());
+    if (!callerItermId(req) && !req.claudeSessionId && !resolveCallerPane(req, snapshots)) {
+      return { ok: false, error: "Cannot determine the sender's session ID, so nothing was sent (the sender is not guessed from another session). Run from a terminal pane or a Claude session with CLAUDE_CODE_SESSION_ID." };
+    }
     rememberIdSession(callerItermId(req) ?? "", req.claudeSessionId);
     let match = await resolveTarget(snapshots);
     let itermSessionId = match.id;
@@ -1625,6 +1662,42 @@ export function registerCoreHandlers(
       match = await resolveTarget(snapshots);
       itermSessionId = match.id;
       resolvedName = match.name;
+    }
+
+    // A background job answering to the target (name, job:<id8>, session id):
+    // one rule against a same-named pane; deposit and wake go to the same pick.
+    {
+      const isIndex = /^\d+$/.test(target.trim());
+      const isId = /^[0-9A-Fa-f-]{20,}$/.test(target);
+      const jobPick = isIndex ? { kind: "none" as const } : pickPaneOrJob(target, isId || match.ambiguous ? null : itermSessionId);
+      if (jobPick.kind === "job") {
+        const job = jobPick.job;
+        const jobName = job.name ?? jobLabel(job.sessionId);
+        const jobSender = resolveSenderLabel(req, snapshots);
+        if (req.claudeSessionId && req.claudeSessionId === job.sessionId) {
+          audit({ action: "refuse", actor: `session:${jobSender}`, target: jobName, outcome: "refused", body: message, reason: "sender and target are the same session" });
+          return { ok: false, error: `Refused: "${jobName}" is you (sender and target are the same session).` };
+        }
+        const { deposit: depositJob } = sendToSessionDelivery(message, jobSender, noReply);
+        const jobEvicted = depositJob ? depositToSessionMailbox(job.sessionId, jobSender, message, noReply ? "beat" : undefined) : undefined;
+        if (jobEvicted) {
+          audit({ action: "send", actor: `session:${jobEvicted.from}`, target: jobName, outcome: "evicted", body: jobEvicted.content, reason: "mailbox full — oldest undrained message discarded to make room" });
+        }
+        log(`send_to_session: job delivery ${jobSender} -> ${jobName} (${job.sessionId.slice(0, 8)}), mailbox only`);
+        const jobEvent = audit({
+          action: "send", actor: `session:${jobSender}`, target: jobName,
+          outcome: "queued", body: message, reason: "background job — stored in its mailbox", meta: { noReply, job: true },
+        });
+        noteInbound(jobName, jobEvent);
+        return {
+          ok: true,
+          result: {
+            sent: true, delivered: false, queued: true, mailboxOnly: true,
+            sessionId: job.sessionId, name: jobName, transport: "job",
+            note: "Stored in the background job's mailbox; it reads it with aibroker_receive or on its channel.",
+          },
+        };
+      }
     }
 
     if (match.ambiguous) {
@@ -1988,8 +2061,9 @@ export function registerCoreHandlers(
    */
   const mailboxSessionId = (req: IpcRequest): string | undefined => {
     const { sessionId: explicitSessionId } = req.params as { sessionId?: string };
-    const rawId = req.itermSessionId ?? explicitSessionId ?? req.sessionId;
-    if (!rawId) return undefined;
+    const hosted = isDaemonHostedCaller(req);
+    const rawId = hosted ? explicitSessionId : (req.itermSessionId ?? explicitSessionId ?? req.sessionId);
+    if (!rawId || rawId === UNKNOWN_SESSION_ID) return undefined;
     // Normalize "w0t0p0:UUID" → "UUID"
     return rawId.includes(":") ? rawId.split(":").pop()! : rawId;
   };
@@ -2011,7 +2085,7 @@ export function registerCoreHandlers(
   server.on("session_mailbox_receive", async (req) => {
     const itermSessionId = mailboxSessionId(req);
     if (!hasMailboxIdentity(req)) {
-      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session" };
+      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session (it is not guessed from another session)" };
     }
     const messages = drainSessionMailbox(await mailboxKeysFor(req, itermSessionId));
     return { ok: true, result: { messages, sessionId: itermSessionId } };
@@ -2021,7 +2095,7 @@ export function registerCoreHandlers(
   server.on("session_mailbox_peek", async (req) => {
     const itermSessionId = mailboxSessionId(req);
     if (!hasMailboxIdentity(req)) {
-      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session" };
+      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session (it is not guessed from another session)" };
     }
     const keys = await mailboxKeysFor(req, itermSessionId);
     if ((req.params as { waiter?: boolean }).waiter) registerMailboxWaiter(keys);
@@ -2032,7 +2106,7 @@ export function registerCoreHandlers(
   server.on("channel_poll", async (req) => {
     const itermSessionId = mailboxSessionId(req);
     if (!hasMailboxIdentity(req)) {
-      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session" };
+      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session (it is not guessed from another session)" };
     }
     const keys = await mailboxKeysFor(req, itermSessionId);
     registerChannelSubscriber(keys);
@@ -2076,7 +2150,7 @@ export function registerCoreHandlers(
   server.on("session_mailbox_ack", async (req) => {
     const itermSessionId = mailboxSessionId(req);
     if (!hasMailboxIdentity(req)) {
-      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session" };
+      return { ok: false, error: "Cannot determine session ID — pass sessionId param or run inside an iTerm session (it is not guessed from another session)" };
     }
     const { count } = req.params as { count?: number };
     const cleared = markMailboxShown(await mailboxKeysFor(req, itermSessionId), count ?? Infinity);

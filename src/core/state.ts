@@ -262,7 +262,7 @@ export function hasAttachAlias(claudeSessionId: string): boolean {
 
 /** Every mailbox key a caller reads: its own id plus any pane viewing its session. */
 export function mailboxKeys(id: string | undefined, claudeSessionId?: string): string[] {
-  const keys = id ? [id] : [];
+  const keys = id ? [id] : claudeSessionId ? [claudeSessionId] : [];
   if (claudeSessionId) {
     for (const [pane, uuid] of attachAliases) {
       if (pane !== id && sameClaudeSession(uuid, claudeSessionId)) keys.push(pane);
@@ -317,6 +317,31 @@ export function drainSessionMailbox(ids: string | string[], now: number = Date.n
   return out.sort((x, y) => x.timestamp - y.timestamp);
 }
 
+/**
+ * Move every undelivered (never shown) message from `fromIds` into `toId`'s
+ * mailbox, oldest first. One-time hand-over when a session takes over an
+ * identity that used to be answered by another key. Returns the count moved.
+ */
+export function moveUnshownMailbox(fromIds: string | string[], toId: string, now: number = Date.now()): number {
+  let moved = 0;
+  for (const id of asKeys(fromIds)) {
+    if (id === toId) continue;
+    const queue = sessionMailboxes.get(id);
+    if (!queue) continue;
+    pruneShown(queue, now);
+    const keep = queue.filter((m) => m.shownAt !== undefined);
+    const take = queue.filter((m) => m.shownAt === undefined);
+    if (take.length === 0) continue;
+    queue.splice(0, queue.length, ...keep);
+    let dest = sessionMailboxes.get(toId);
+    if (!dest) { dest = []; sessionMailboxes.set(toId, dest); }
+    dest.push(...take);
+    moved += take.length;
+  }
+  if (moved) sessionMailboxes.get(toId)?.sort((a, b) => a.timestamp - b.timestamp);
+  return moved;
+}
+
 // ── Mailbox waiters ──
 // `aibroker mailbox wait` heartbeats through session_mailbox_peek; a waiter is
 // active while its last heartbeat is recent, so a dead process drops out alone.
@@ -350,6 +375,15 @@ export function registerChannelSubscriber(ids: string | string[], now: number = 
 export function hasLiveChannel(ids: string | string[] | undefined, now: number = Date.now()): boolean {
   if (!ids) return false;
   return asKeys(ids).some((id) => now - (channelSeen.get(id) ?? -Infinity) <= CHANNEL_TTL_MS);
+}
+
+/** A subscriber/waiter seen within this window still counts as "live" for name collisions. */
+export const SUBSCRIBER_RECENT_MS = 10 * 60_000;
+
+/** Latest channel-poll or mailbox-waiter heartbeat across the keys (0 = never seen). */
+export function lastSubscribedAt(ids: string | string[] | undefined): number {
+  if (!ids) return 0;
+  return Math.max(0, ...asKeys(ids).map((id) => Math.max(channelSeen.get(id) ?? 0, waiterSeen.get(id) ?? 0)));
 }
 
 export function dropChannelSubscriber(ids: string | string[]): void {

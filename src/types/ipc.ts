@@ -41,6 +41,10 @@ export interface IpcRequest {
    * uuid is what ties the two together for mailbox routing.
    */
   claudeSessionId?: string;
+  /** Background job's Claude Code session name (from its job state file), when the caller is a job. */
+  jobName?: string;
+  /** The caller runs as a Claude Code background job (CLAUDE_JOB_DIR set). */
+  isJob?: boolean;
   method: string;
   params: Record<string, unknown>;
 }

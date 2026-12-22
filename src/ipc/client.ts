@@ -8,10 +8,10 @@
 import { connect, Socket } from "node:net";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 
 import { execFileSync } from "node:child_process";
-import { readlinkSync } from "node:fs";
+import { readlinkSync, readFileSync } from "node:fs";
 
 import type { IpcRequest, IpcResponse } from "../types/ipc.js";
 import { parseSessionIdArg } from "../core/claude-attach.js";
@@ -66,12 +66,27 @@ export function isDaemonHostedCommand(cmd: string): boolean {
   return /--bg-pty-host|--fork-session|\bdaemon run\b|--spawned-by/.test(cmd);
 }
 
+/** A Claude Code background job carries CLAUDE_JOB_DIR; it owns no terminal pane. */
+export function isBackgroundJobEnv(env: NodeJS.ProcessEnv): boolean {
+  return !!env.CLAUDE_JOB_DIR;
+}
+
+/** The Claude Code name of this background job: `name` in `$CLAUDE_JOB_DIR/state.json`. */
+export function readJobName(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (!env.CLAUDE_JOB_DIR) return undefined;
+  try {
+    const n = JSON.parse(readFileSync(join(env.CLAUDE_JOB_DIR, "state.json"), "utf8"))?.name;
+    return typeof n === "string" && n.trim() ? n.trim() : undefined;
+  } catch { return undefined; }
+}
+
 let _daemonHosted: boolean | undefined;
 
 /** Whether any ancestor of this process is daemon-hosted (cached; false when unknown). */
 function callerDaemonHosted(): boolean {
   if (_daemonHosted !== undefined) return _daemonHosted;
   _daemonHosted = false;
+  if (isBackgroundJobEnv(process.env)) { _daemonHosted = true; return true; }
   try {
     let pid = process.ppid;
     for (let hop = 0; hop < 8 && pid > 1; hop++) {
@@ -309,21 +324,23 @@ export class WatcherClient {
       }
 
       socket = connect(this.socketPath, () => {
+        // A hosted caller (background job) inherits the spawning pane's env
+        // ids; it must not present them as its own identity.
+        const hosted = process.env.PAI_WORKER !== "1" && callerDaemonHosted();
         const request: IpcRequest = {
           id: randomUUID(),
-          sessionId: this.sessionId,
+          sessionId: hosted ? UNKNOWN_SESSION_ID : this.sessionId,
           method,
           params,
         };
         // Same reasoning as the constructor: a worker must never claim the
         // pane's inherited env-var identity.
         const isWorker = process.env.PAI_WORKER === "1";
-        const itermId = isWorker ? undefined : process.env.ITERM_SESSION_ID;
+        const itermId = isWorker || hosted ? undefined : process.env.ITERM_SESSION_ID;
         if (itermId) request.itermSessionId = itermId;
-        if (!isWorker && process.env.TMUX_PANE) request.tmuxPane = process.env.TMUX_PANE;
+        if (!isWorker && !hosted && process.env.TMUX_PANE) request.tmuxPane = process.env.TMUX_PANE;
         // A daemon-hosted caller owns no terminal: the tty the ancestor walk
         // finds is the daemon spawner's, so it is withheld and flagged instead.
-        const hosted = !isWorker && callerDaemonHosted();
         if (hosted) {
           request.daemonHosted = true;
         } else {
@@ -332,6 +349,11 @@ export class WatcherClient {
         }
         const claudeSessionId = isWorker ? undefined : callerClaudeSessionId();
         if (claudeSessionId) request.claudeSessionId = claudeSessionId;
+        if (!isWorker && isBackgroundJobEnv(process.env)) {
+          request.isJob = true;
+          const jobName = readJobName();
+          if (jobName) request.jobName = jobName;
+        }
         socket!.write(JSON.stringify(request) + "\n");
       });
 
