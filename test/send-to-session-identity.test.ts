@@ -1212,3 +1212,14 @@ test("F/d: client identity is computed per call from the environment (job wins o
     }
   }
 });
+
+test("G: dispatch from a job is audited as session:<job name> and the delivered text names the job; non-job unchanged", async () => {
+  const { readAudit } = await import("../src/daemon/audit.js");
+  const { dispatchText } = await import("../src/daemon/core-handlers.js");
+  const jobReq = jobInheriting({ method: "dispatch", params: { project: "no-such-project-xyz", message: "hello", noSpawn: true } });
+  assert.equal(dispatchText(jobReq, "hello"), "(from Job X) hello");
+  await registerAndCapture().get("dispatch")!(jobReq);
+  const ev = readAudit({}).filter((e) => e.action === "dispatch").pop();
+  assert.equal(ev?.actor, "session:Job X");
+  assert.equal(dispatchText(req({ sessionId: PAI_TERM }), "hello"), "hello");
+});
