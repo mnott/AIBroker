@@ -1081,3 +1081,77 @@ test("D: isBackgroundJobEnv recognises CLAUDE_JOB_DIR", async () => {
   assert.equal(isBackgroundJobEnv({ CLAUDE_JOB_DIR: "/x" }), true);
   assert.equal(isBackgroundJobEnv({}), false);
 });
+
+// ── E: background jobs are addressable by their session name ────────────────
+const JOB_J = "9d8e7f60-aaaa-4bbb-8ccc-0123456789ab";
+const jobReq = (fields: Partial<IpcRequest>) => req({ sessionId: "unknown-session", daemonHosted: true, isJob: true, claudeSessionId: JOB_J, ...fields });
+
+test("E/a: job registers as PAI; send_to_session(PAI) from another session lands in ITS mailbox, receive returns it", () => withStubLock(async () => {
+  invalidateSnapshotCache();
+  const original = _internal.runItermJxa;
+  _internal.runItermJxa = () => APPLESCRIPT_ONE_LIVE_SESSION;
+  try {
+    const h = registerAndCapture();
+    // first IPC contact registers the job under its name
+    await h.get("session_mailbox_peek")!(jobReq({ method: "session_mailbox_peek", jobName: "PAI" }));
+    const reg = await h.get("sessions")!(req({ method: "sessions", sessionId: "session-live-1" }));
+    const row = ((reg as any).result.sessions as any[]).find((s) => s.transport === "job");
+    assert.equal(row.name, "PAI");
+    assert.equal(row.claudeSessionId, JOB_J);
+    assert.equal(resolveSenderLabel(jobReq({ jobName: "PAI" }), []), "PAI");
+    const r = await h.get("send_to_session")!(req({ sessionId: "session-live-1", itermSessionId: "session-live-1", params: { target: "PAI", message: "hello job" } }));
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal((r as any).result.sessionId, JOB_J);
+    const got = await h.get("session_mailbox_receive")!(jobReq({ method: "session_mailbox_receive", jobName: "PAI" }));
+    assert.deepEqual(((got as any).result.messages as any[]).map((m) => m.content), ["hello job"]);
+  } finally {
+    _internal.runItermJxa = original;
+    invalidateSnapshotCache();
+    await dropFacadeMemo();
+  }
+}));
+
+test("E/c: job without a resolvable name is labelled job:<id8> and receives messages sent to that label", () => withStubLock(async () => {
+  invalidateSnapshotCache();
+  const JOB_N = "c0ffee11-aaaa-4bbb-8ccc-0123456789ab";
+  const original = _internal.runItermJxa;
+  _internal.runItermJxa = () => APPLESCRIPT_ONE_LIVE_SESSION;
+  try {
+    const h = registerAndCapture();
+    const nj = (f: Partial<IpcRequest> = {}) => jobReq({ claudeSessionId: JOB_N, ...f });
+    await h.get("session_mailbox_peek")!(nj({ method: "session_mailbox_peek" }));
+    assert.equal(resolveSenderLabel(nj(), []), "job:c0ffee11");
+    const r = await h.get("send_to_session")!(req({ sessionId: "session-live-1", itermSessionId: "session-live-1", params: { target: "job:c0ffee11", message: "to unnamed" } }));
+    assert.equal(r.ok, true, JSON.stringify(r));
+    const got = await h.get("session_mailbox_receive")!(nj({ method: "session_mailbox_receive" }));
+    assert.deepEqual(((got as any).result.messages as any[]).map((m) => m.content), ["to unnamed"]);
+  } finally {
+    _internal.runItermJxa = original;
+    invalidateSnapshotCache();
+    await dropFacadeMemo();
+  }
+}));
+
+test("E/migrate: first registration moves undelivered mail left in the same-named pane mailbox, once", async () => {
+  const { depositToSessionMailbox, peekSessionMailbox } = await import("../src/core/state.js");
+  const JOB_M = "aa11bb22-aaaa-4bbb-8ccc-0123456789ab";
+  setPersistentSessionName("pane-migrate-1", "MigrateMe");
+  depositToSessionMailbox("pane-migrate-1", "x", "left behind");
+  const h = registerAndCapture();
+  const mj = () => jobReq({ claudeSessionId: JOB_M, jobName: "MigrateMe", method: "session_mailbox_peek" });
+  await h.get("session_mailbox_peek")!(mj());
+  assert.deepEqual(peekSessionMailbox(JOB_M).map((m) => m.content), ["left behind"]);
+  assert.equal(peekSessionMailbox("pane-migrate-1").length, 0);
+  depositToSessionMailbox("pane-migrate-1", "x", "later pane mail");
+  await h.get("session_mailbox_peek")!(mj()); // second contact: nothing moves again
+  assert.equal(peekSessionMailbox("pane-migrate-1").length, 1);
+  drainSessionMailbox(JOB_M); drainSessionMailbox("pane-migrate-1");
+});
+
+test("E: pickNameCollision — subscribed side wins; tie goes to the more recent registration", () => {
+  const now = 1_000_000_000;
+  assert.equal(ds.pickNameCollision({ lastSubscribed: 0, start: 10 }, { lastSubscribed: now - 1000, ts: 5 }, now).pick, "job");
+  assert.equal(ds.pickNameCollision({ lastSubscribed: now - 1000, start: 1 }, { lastSubscribed: 0, ts: 50 }, now).pick, "pane");
+  assert.equal(ds.pickNameCollision({ lastSubscribed: 0, start: 10 }, { lastSubscribed: 0, ts: 50 }, now).pick, "job");
+  assert.equal(ds.pickNameCollision({ lastSubscribed: 0, start: 90 }, { lastSubscribed: 0, ts: 50 }, now).pick, "pane");
+});

@@ -107,3 +107,83 @@ export function armDaemonViaMailbox(
   deposit(sessionId, "aibroker-manage", daemonGoalRequest(goal, until));
   return "goal request delivered to the session's mailbox (daemon-hosted: nothing typed, arming is not verified; the session sets /goal itself when it reads it)";
 }
+
+// ── Background jobs (CLAUDE_JOB_DIR, no terminal pane) ─────────────────────
+// A job registers itself on its first IPC contact under its Claude Code name
+// (state.json in its job dir) and its Claude session id; mailbox key = that id.
+
+export interface JobSession {
+  sessionId: string;
+  name?: string;
+  kind: "claude-job";
+  transport: "job";
+  /** First registration of this session id (stays put). */
+  ts: number;
+  /** Last IPC contact. */
+  seen: number;
+}
+
+const JOB_STALE_MS = 24 * 3600_000;
+const jobPath = (): string => join(getAppDir(), "job-sessions.json");
+
+function readJobs(path: string): Record<string, JobSession> {
+  try {
+    const m = JSON.parse(readFileSync(path, "utf8"));
+    return m && typeof m === "object" ? m : {};
+  } catch { return {}; }
+}
+
+/** The label of a job without a resolvable name — addressable as a target. */
+export const jobLabel = (sessionId: string): string => `job:${sessionId.slice(0, 8)}`;
+
+/** Register or refresh a job. `first` is true only when this session id was not known. */
+export function recordJobSession(
+  s: { claudeSessionId: string; name?: string; now?: number },
+  path: string = jobPath(),
+): { entry: JobSession; first: boolean } {
+  const now = s.now ?? Date.now();
+  const map = readJobs(path);
+  const prev = map[s.claudeSessionId];
+  if (prev && (!s.name || prev.name === s.name) && now - prev.seen < 60_000) return { entry: prev, first: false };
+  const entry: JobSession = {
+    sessionId: s.claudeSessionId,
+    name: s.name ?? prev?.name,
+    kind: "claude-job",
+    transport: "job",
+    ts: prev?.ts ?? now,
+    seen: now,
+  };
+  map[s.claudeSessionId] = entry;
+  try { writeFileSync(path, JSON.stringify(map)); } catch { /* registry is best effort */ }
+  return { entry, first: !prev };
+}
+
+export function listJobSessions(now: number = Date.now(), path: string = jobPath()): JobSession[] {
+  return Object.values(readJobs(path)).filter((j) => now - j.seen < JOB_STALE_MS).sort((a, b) => b.ts - a.ts);
+}
+
+/** Jobs a target string addresses: its name (case-insensitive), its `job:<id8>` label, or its session id. */
+export function findJobsByTarget(target: string, now: number = Date.now(), path: string = jobPath()): JobSession[] {
+  const t = target.trim().toLowerCase();
+  if (!t) return [];
+  return listJobSessions(now, path).filter((j) =>
+    j.sessionId.toLowerCase() === t || jobLabel(j.sessionId).toLowerCase() === t || j.name?.toLowerCase() === t);
+}
+
+/**
+ * ONE rule for a name answered by both a terminal pane and a job: the side that
+ * is live and subscribed (channel poll / mailbox waiter within `recentMs`) wins;
+ * both or neither: the job when it registered after the pane started, else the pane.
+ */
+export function pickNameCollision(
+  pane: { lastSubscribed: number; start: number },
+  job: { lastSubscribed: number; ts: number },
+  now: number = Date.now(),
+  recentMs: number = 10 * 60_000,
+): { pick: "pane" | "job"; why: string } {
+  const paneLive = pane.lastSubscribed > 0 && now - pane.lastSubscribed <= recentMs;
+  const jobLive = job.lastSubscribed > 0 && now - job.lastSubscribed <= recentMs;
+  if (paneLive !== jobLive) return jobLive ? { pick: "job", why: "only the job is subscribed" } : { pick: "pane", why: "only the pane is subscribed" };
+  const why = paneLive ? "both subscribed" : "neither subscribed";
+  return job.ts > pane.start ? { pick: "job", why: `${why}; job registered more recently` } : { pick: "pane", why: `${why}; pane started more recently` };
+}

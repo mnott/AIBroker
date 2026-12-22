@@ -865,9 +865,19 @@ async function attemptMessageDelivery(route: InboundRoute, body: string): Promis
   // resolve the same way whatever the enumeration order. ONE resolved target
   // is used for the deposit, the mailbox keys and the wake.
   const hits = await matchAllSessions([route.owner], candidates, { prefer: async (s) => ((await isClaudeSession(s.id)) ? 1 : 0) });
-  if (hits.length === 0) return { ok: false, retry: true, detail: `no live session matches owner "${route.owner}"` };
-  const topScore = hits[0].score;
+  const topScore = hits[0]?.score;
   const best = hits.filter((h) => h.score === topScore).sort((a, b) => (a.session.id < b.session.id ? -1 : a.session.id > b.session.id ? 1 : 0));
+  // A background job answering to the owner's name competes with the pane under
+  // the one shared rule (job-route.ts); deposit and wake follow the same pick.
+  const { pickPaneOrJob } = await import("./job-route.js");
+  const pick = pickPaneOrJob(route.owner, best[0]?.session.id ?? null);
+  if (pick.kind === "job") {
+    const jobName = pick.job.name ?? route.owner;
+    depositToSessionMailbox(pick.job.sessionId, `inbound:${route.name}`, body);
+    log(`inbound: owner "${route.owner}" → background job ${pick.job.sessionId.slice(0, 8)} ("${jobName}")`);
+    return { ok: true, detail: `queued in background job ${jobName}'s mailbox (its channel/waiter wakes it)` };
+  }
+  if (!best[0]) return { ok: false, retry: true, detail: `no live session matches owner "${route.owner}"` };
   const target = best[0].session;
   log(`inbound: owner "${route.owner}" → session ${target.id} ("${target.name}"), ${hits.length} candidate(s), ${best.length} tied at best rank`);
 
