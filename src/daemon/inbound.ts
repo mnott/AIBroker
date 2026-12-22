@@ -847,7 +847,7 @@ export async function deliverInbound(route: InboundRoute, payload: unknown): Pro
  * whatever session state exists at that later moment.
  */
 async function attemptMessageDelivery(route: InboundRoute, body: string): Promise<DeliveryResult> {
-  const { matchSession } = await import("../core/session-match.js");
+  const { matchAllSessions } = await import("../core/session-match.js");
   const { snapshotAllSessions, isClaudeSession } = await import("../transport/sync-facade.js");
   const { getAllPersistentSessionNames, lookupPersistentName } = await import("../core/persistence.js");
   const { depositToSessionMailbox } = await import("../core/state.js");
@@ -860,9 +860,16 @@ async function attemptMessageDelivery(route: InboundRoute, body: string): Promis
   }));
   // Prefer a live Claude pane when the owner's name is also answered by a
   // stale shell tab — same ranking as send_to_session.
-  const hit = await matchSession([route.owner], candidates, { prefer: async (s) => ((await isClaudeSession(s.id)) ? 1 : 0) });
-  if (!hit) return { ok: false, retry: true, detail: `no live session matches owner "${route.owner}"` };
-  const target = hit.session;
+  // Deterministic pick among every session answering to the owner's name:
+  // live Claude first (prefer), then stable id order, so two same-named tabs
+  // resolve the same way whatever the enumeration order. ONE resolved target
+  // is used for the deposit, the mailbox keys and the wake.
+  const hits = await matchAllSessions([route.owner], candidates, { prefer: async (s) => ((await isClaudeSession(s.id)) ? 1 : 0) });
+  if (hits.length === 0) return { ok: false, retry: true, detail: `no live session matches owner "${route.owner}"` };
+  const topScore = hits[0].score;
+  const best = hits.filter((h) => h.score === topScore).sort((a, b) => (a.session.id < b.session.id ? -1 : a.session.id > b.session.id ? 1 : 0));
+  const target = best[0].session;
+  log(`inbound: owner "${route.owner}" → session ${target.id} ("${target.name}"), ${hits.length} candidate(s), ${best.length} tied at best rank`);
 
   // Same refusal as send_to_session: a shell would execute what a Claude
   // prompt would merely read, and an inbound payload is the last thing that

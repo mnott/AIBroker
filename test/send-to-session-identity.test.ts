@@ -88,7 +88,7 @@ async function dropFacadeMemo() {
 }
 
 function req(fields: Partial<IpcRequest>): IpcRequest {
-  return { id: "r1", sessionId: "unknown-session", method: "send_to_session", params: {}, ...fields } as IpcRequest;
+  return { id: "r1", sessionId: "session-caller-x", method: "send_to_session", params: {}, ...fields } as IpcRequest;
 }
 
 // ── A: a failed enumeration must retry, then queue — never "not found" ─────
@@ -1032,4 +1032,52 @@ test("daemon: arming goes through the mailbox, nothing typed; refusal text names
   assert.match(sent[0][2], /\/goal ship it \(until 8h\)/);
   assert.match(msg, /mailbox/);
   assert.match(ds.DAEMON_NO_GOAL_CHANNEL, /mailbox/);
+});
+
+// ── D: a background job has its own mailbox identity ───────────────────────
+
+const JOB_UUID = "4f3a9c1e-1111-4222-8333-944455556666";
+const paiPane: SessionSnapshot = {
+  id: "session-pai-1", name: "claude", profileName: "Default", tabTitle: null,
+  tty: "/dev/ttys021", atPrompt: false, paiName: "PAI",
+};
+const mbReq = (fields: Partial<IpcRequest>) => req({ method: "session_mailbox_receive", ...fields });
+
+test("D/T1: hosted caller with the spawning pane's id drains its OWN mailbox, not that pane's, and is not labelled as it", async () => {
+  const { depositToSessionMailbox } = await import("../src/core/state.js");
+  depositToSessionMailbox("session-pai-1", "someone", "for PAI only");
+  depositToSessionMailbox(JOB_UUID, "someone", "for the job");
+  const recv = registerAndCapture().get("session_mailbox_receive")!;
+  const hosted = { sessionId: "session-pai-1", daemonHosted: true, claudeSessionId: JOB_UUID } as Partial<IpcRequest>;
+  const r = await recv(mbReq(hosted));
+  assert.equal(r.ok, true);
+  const msgs = (r as any).result.messages as Array<{ content: string }>;
+  assert.deepEqual(msgs.map((m) => m.content), ["for the job"]);
+  // PAI's own deposit is still there.
+  assert.deepEqual(drainSessionMailbox("session-pai-1").map((m) => m.content), ["for PAI only"]);
+  // Sender label is the job's, so targeting PAI is not a "same session" send.
+  assert.equal(callerItermId(req(hosted)), undefined);
+  const label = resolveSenderLabel(req(hosted), [paiPane]);
+  assert.equal(label, `job:${JOB_UUID.slice(0, 8)}`);
+  assert.notEqual(label, "PAI");
+});
+
+test("D/T2: a caller with no identity at all gets a clear error, not a shared unknown-session mailbox", async () => {
+  const { depositToSessionMailbox } = await import("../src/core/state.js");
+  depositToSessionMailbox("unknown-session", "someone", "stray");
+  const handlers = registerAndCapture();
+  const r = await handlers.get("session_mailbox_receive")!(mbReq({ sessionId: "unknown-session" }));
+  assert.equal(r.ok, false);
+  assert.match((r as any).error, /Cannot determine session ID/);
+  assert.match((r as any).error, /not guessed/);
+  const s = await handlers.get("send_to_session")!(req({ sessionId: "unknown-session", params: { target: "PAI", message: "hi" } }));
+  assert.equal(s.ok, false);
+  assert.match((s as any).error, /Cannot determine the sender/);
+  drainSessionMailbox("unknown-session");
+});
+
+test("D: isBackgroundJobEnv recognises CLAUDE_JOB_DIR", async () => {
+  const { isBackgroundJobEnv } = await import("../src/ipc/client.js");
+  assert.equal(isBackgroundJobEnv({ CLAUDE_JOB_DIR: "/x" }), true);
+  assert.equal(isBackgroundJobEnv({}), false);
 });
