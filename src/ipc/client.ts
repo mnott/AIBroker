@@ -73,11 +73,22 @@ export function isBackgroundJobEnv(env: NodeJS.ProcessEnv): boolean {
 
 /** The Claude Code name of this background job: `name` in `$CLAUDE_JOB_DIR/state.json`. */
 export function readJobName(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const n = readJobState(env)?.name;
+  return typeof n === "string" && n.trim() ? n.trim() : undefined;
+}
+
+/** state.json of this background job (read per call: the name can change while the process lives). */
+export function readJobState(env: NodeJS.ProcessEnv = process.env): { name?: unknown; sessionId?: unknown } | undefined {
   if (!env.CLAUDE_JOB_DIR) return undefined;
-  try {
-    const n = JSON.parse(readFileSync(join(env.CLAUDE_JOB_DIR, "state.json"), "utf8"))?.name;
-    return typeof n === "string" && n.trim() ? n.trim() : undefined;
-  } catch { return undefined; }
+  try { return JSON.parse(readFileSync(join(env.CLAUDE_JOB_DIR, "state.json"), "utf8")); } catch { return undefined; }
+}
+
+/** The Claude session id of this background job: env first, else state.json. */
+export function jobClaudeSessionId(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const fromEnv = env.CLAUDE_CODE_SESSION_ID?.trim();
+  if (fromEnv && /^[0-9a-f]{8}/i.test(fromEnv)) return fromEnv;
+  const id = readJobState(env)?.sessionId;
+  return typeof id === "string" && /^[0-9a-f]{8}/i.test(id) ? id : undefined;
 }
 
 let _daemonHosted: boolean | undefined;
@@ -150,7 +161,6 @@ function resolveTty(): string | null {
 export const UNKNOWN_SESSION_ID = "unknown-session";
 
 export class WatcherClient {
-  private readonly sessionId: string;
   private readonly socketPath: string;
 
   constructor(socketPath: string) {
@@ -170,10 +180,14 @@ export class WatcherClient {
      * `w0t0p0:UUID` format), which would otherwise eat "worker" and leave a
      * bare pid.
      */
-    this.sessionId = process.env.PAI_WORKER === "1"
-      ? `worker-${process.pid}`
-      : (process.env.TERM_SESSION_ID ?? UNKNOWN_SESSION_ID);
     this.socketPath = socketPath;
+  }
+
+  /** Computed per call, never cached: a background job's identity outranks every inherited terminal id. */
+  private get sessionId(): string {
+    if (process.env.PAI_WORKER === "1") return `worker-${process.pid}`;
+    if (isBackgroundJobEnv(process.env)) return UNKNOWN_SESSION_ID;
+    return process.env.TERM_SESSION_ID ?? UNKNOWN_SESSION_ID;
   }
 
   get session(): string {
@@ -326,7 +340,7 @@ export class WatcherClient {
       socket = connect(this.socketPath, () => {
         // A hosted caller (background job) inherits the spawning pane's env
         // ids; it must not present them as its own identity.
-        const hosted = process.env.PAI_WORKER !== "1" && callerDaemonHosted();
+        const hosted = process.env.PAI_WORKER !== "1" && (isBackgroundJobEnv(process.env) || callerDaemonHosted());
         const request: IpcRequest = {
           id: randomUUID(),
           sessionId: hosted ? UNKNOWN_SESSION_ID : this.sessionId,
@@ -347,7 +361,8 @@ export class WatcherClient {
           const tty = callerTty();
           if (tty) request.callerTty = tty;
         }
-        const claudeSessionId = isWorker ? undefined : callerClaudeSessionId();
+        const claudeSessionId = isWorker ? undefined
+          : (isBackgroundJobEnv(process.env) ? jobClaudeSessionId() : undefined) ?? callerClaudeSessionId();
         if (claudeSessionId) request.claudeSessionId = claudeSessionId;
         if (!isWorker && isBackgroundJobEnv(process.env)) {
           request.isJob = true;

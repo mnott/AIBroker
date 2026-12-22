@@ -279,6 +279,8 @@ export function snapForCaller(id: string | undefined, claudeSessionId: string | 
  * wrong tab); with no attach viewer, the claimed pane stands.
  */
 export function resolveCallerPane(req: IpcRequest, snapshots: SessionSnapshot[]): SessionSnapshot | undefined {
+  // A background job owns no pane: its identity beats every inherited terminal id.
+  if (req.isJob) return undefined;
   return snapForCaller(callerItermId(req), req.claudeSessionId, snapshots,
     // A caller the client flagged as daemon-hosted has no terminal of its own: any tty is the spawner's.
     req.daemonHosted ? undefined : req.callerTty, isDaemonHostedCaller(req));
@@ -290,7 +292,7 @@ export function resolveCallerPane(req: IpcRequest, snapshots: SessionSnapshot[])
  * nothing about the spawner (env id, tty, cwd) may be attributed to them.
  */
 export function isDaemonHostedCaller(req: IpcRequest): boolean {
-  return !!req.daemonHosted || !!findDaemonSession(req.claudeSessionId);
+  return !!req.daemonHosted || !!req.isJob || !!findDaemonSession(req.claudeSessionId);
 }
 
 /**
@@ -383,6 +385,12 @@ export async function resolveMailboxKeys(id: string | undefined, uuid: string | 
 }
 
 export function resolveSenderLabel(req: IpcRequest, snapshots: SessionSnapshot[]): string {
+  // A background job is named by its own job name, whatever terminal ids it inherited.
+  if (req.isJob && req.claudeSessionId) {
+    return req.jobName
+      ?? listJobSessions().find((j) => j.sessionId === req.claudeSessionId)?.name
+      ?? jobLabel(req.claudeSessionId);
+  }
   const senderItermId = callerItermId(req);
   const senderSnap = resolveCallerPane(req, snapshots);
   if (senderSnap) return senderSnap.paiName ?? senderSnap.id;

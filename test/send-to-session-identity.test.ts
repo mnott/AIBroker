@@ -1155,3 +1155,60 @@ test("E: pickNameCollision — subscribed side wins; tie goes to the more recent
   assert.equal(ds.pickNameCollision({ lastSubscribed: 0, start: 10 }, { lastSubscribed: 0, ts: 50 }, now).pick, "job");
   assert.equal(ds.pickNameCollision({ lastSubscribed: 0, start: 90 }, { lastSubscribed: 0, ts: 50 }, now).pick, "pane");
 });
+
+// ── F: a job's identity outranks every inherited terminal id (issue #8, part 3) ──
+const JOB_F = "fe408e8e-f7b8-4eb1-8fa6-8d74ad9c34c9";
+const PAI_TERM = "w0t0p0:34C1939A-994E-4FE3-AA95-BE1D5362711A";
+const jobInheriting = (fields: Partial<IpcRequest> = {}) =>
+  req({ sessionId: PAI_TERM, isJob: true, jobName: "Job X", claudeSessionId: JOB_F, ...fields });
+
+test("F/a: job env with the PAI tab's TERM_SESSION_ID resolves as the job, never the PAI pane", async () => {
+  const pane: SessionSnapshot = { ...paiPane, id: "34C1939A-994E-4FE3-AA95-BE1D5362711A" };
+  assert.equal(callerItermId(jobInheriting()), undefined);
+  assert.equal(resolveSenderLabel(jobInheriting(), [pane]), "Job X");
+  const { resolveCallerPane, callerSelfId } = await import("../src/daemon/core-handlers.js");
+  assert.equal(resolveCallerPane(jobInheriting({ callerTty: "/dev/ttys021" }), [pane]), undefined);
+  assert.equal(await callerSelfId(jobInheriting(), [pane]), JOB_F);
+  // mailbox key is the job's Claude session id
+  const { depositToSessionMailbox } = await import("../src/core/state.js");
+  depositToSessionMailbox(pane.id, "someone", "for PAI only");
+  depositToSessionMailbox(JOB_F, "someone", "for the job");
+  const r = await registerAndCapture().get("session_mailbox_receive")!(mbReq(jobInheriting()));
+  assert.deepEqual(((r as any).result.messages as any[]).map((m) => m.content), ["for the job"]);
+  assert.deepEqual(drainSessionMailbox(pane.id).map((m) => m.content), ["for PAI only"]);
+});
+
+test("F/b: any call from a job (dispatch path included) registers it, without needing the daemonHosted flag", () => withStubLock(async () => {
+  const h = registerAndCapture();
+  assert.ok(h.get("dispatch"), "dispatch handler is registered through the same wrapper");
+  await h.get("session_mailbox_peek")!(jobInheriting({ method: "session_mailbox_peek" }));
+  assert.equal(ds.listJobSessions().find((j) => j.sessionId === JOB_F)?.name, "Job X");
+}));
+
+test("F/c: a non-job caller with TERM_SESSION_ID still resolves to its pane", async () => {
+  const pane: SessionSnapshot = { ...paiPane, id: "34C1939A-994E-4FE3-AA95-BE1D5362711A" };
+  const r = req({ sessionId: PAI_TERM });
+  assert.equal(callerItermId(r), "34C1939A-994E-4FE3-AA95-BE1D5362711A");
+  assert.equal(resolveSenderLabel(r, [pane]), "PAI");
+});
+
+test("F/d: client identity is computed per call from the environment (job wins over TERM_SESSION_ID)", async () => {
+  const { WatcherClient, UNKNOWN_SESSION_ID, jobClaudeSessionId } = await import("../src/ipc/client.js");
+  const saved = { t: process.env.TERM_SESSION_ID, j: process.env.CLAUDE_JOB_DIR, c: process.env.CLAUDE_CODE_SESSION_ID, w: process.env.PAI_WORKER };
+  const dir = mkdtempSync(join(tmpdir(), "job-"));
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(join(dir, "state.json"), JSON.stringify({ name: "Job X", sessionId: JOB_F }));
+  try {
+    delete process.env.CLAUDE_JOB_DIR; delete process.env.CLAUDE_CODE_SESSION_ID; delete process.env.PAI_WORKER;
+    process.env.TERM_SESSION_ID = PAI_TERM;
+    const c = new WatcherClient("/nonexistent.sock");
+    assert.equal(c.session, PAI_TERM, "non-job: unchanged");
+    process.env.CLAUDE_JOB_DIR = dir; // changes after construction are honoured
+    assert.equal(c.session, UNKNOWN_SESSION_ID);
+    assert.equal(jobClaudeSessionId(process.env), JOB_F);
+  } finally {
+    for (const [k, v] of [["TERM_SESSION_ID", saved.t], ["CLAUDE_JOB_DIR", saved.j], ["CLAUDE_CODE_SESSION_ID", saved.c], ["PAI_WORKER", saved.w]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+});

@@ -16,7 +16,7 @@ import { readPaiSessionMap, paneSuffix } from "./pai-session-map.js";
 
 /** Register/refresh the calling job; on its first registration take over mail left for its name. */
 export function noteJobCaller(req: IpcRequest): void {
-  if (!req.claudeSessionId || !req.daemonHosted || !req.isJob) return;
+  if (!req.claudeSessionId || !req.isJob) return;
   try {
     const { entry, first } = recordJobSession({ claudeSessionId: req.claudeSessionId, name: req.jobName });
     if (first && entry.name) {
