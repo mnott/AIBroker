@@ -157,13 +157,13 @@ async function detectSessionId(): Promise<string | undefined> {
 // 1. ITERM_SESSION_ID env var (set by iTerm per tab)
 // 2. AIBP registration with hub (hub resolves identity)
 // 3. TTY detection (legacy — fragile but works on macOS)
-_resolvedSessionId = process.env.TMUX_PANE ?? process.env.ITERM_SESSION_ID?.split(":")[1] ?? await detectSessionId();
+_resolvedSessionId = process.env.CLAUDE_JOB_DIR ? undefined : process.env.TMUX_PANE ?? process.env.ITERM_SESSION_ID?.split(":")[1] ?? await detectSessionId();
 
 async function registerWithAibp(): Promise<void> {
   // A worker child process inherits ITERM_SESSION_ID/TMUX_PANE from the pane
   // it was spawned in — registering would join it to the pane owner's AIBP
   // session channel under the owner's own identity. See getSessionId().
-  if (process.env.PAI_WORKER === "1") return;
+  if (process.env.PAI_WORKER === "1" || process.env.CLAUDE_JOB_DIR) return;
   try {
     const pluginId = _resolvedSessionId ?? `mcp-${process.pid}`;
     const sessionEnvId = process.env.TMUX_PANE ?? process.env.ITERM_SESSION_ID?.split(":")[1] ?? _resolvedSessionId;
@@ -192,6 +192,9 @@ function getSessionId(): string | undefined {
   // owner's real mailbox. undefined here is deliberate: callers must not
   // fall back to a guess that is actually someone else's session.
   if (process.env.PAI_WORKER === "1") return undefined;
+  // A background job owns no pane: its identity is its job/Claude session id
+  // (carried on every request), never an inherited terminal id. Per call.
+  if (process.env.CLAUDE_JOB_DIR) return undefined;
   // Inside tmux, the pane id is the authoritative per-session identity (it equals
   // the daemon's snapshot id for tmux sessions). It must win over any AIBP/iTerm
   // value, which would be the stale id of the tab that started the tmux server.
