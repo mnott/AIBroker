@@ -342,7 +342,14 @@ export async function callerSelfId(req: IpcRequest, snapshots?: SessionSnapshot[
   return resolved?.id;
 }
 
+/** The text a dispatch delivers: a job's name rides along, other callers unchanged. */
+export function dispatchText(req: IpcRequest, message: string): string {
+  return req.isJob && req.claudeSessionId ? `(from ${resolveSenderLabel(req, [])}) ${message}` : message;
+}
+
 async function callerLabel(req: IpcRequest): Promise<string> {
+  // A background job is audited by its job name, never the literal unknown-session.
+  if (req.isJob && req.claudeSessionId) return `session:${resolveSenderLabel(req, [])}`;
   const id = callerItermId(req);
   if (id) {
     const snap = resolveCallerPane(req, await snapshotAllSessions());
@@ -983,7 +990,9 @@ export function registerCoreHandlers(
     const { dispatch } = await import("./dispatch.js");
     const actor = await callerLabel(req);
     try {
-      const result = await dispatch(project, message, { noSpawn, budgetMs, spawnTimeoutMs, deliverTimeoutMs });
+      // A job has no pane to reply to, but the receiver should still see who sent it.
+      const delivered = dispatchText(req, message);
+      const result = await dispatch(project, delivered, { noSpawn, budgetMs, spawnTimeoutMs, deliverTimeoutMs });
       const eventId = audit({
         action: "dispatch", actor, target: result.session || project,
         outcome: result.outcome, body: message,
